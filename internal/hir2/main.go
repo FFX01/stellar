@@ -326,6 +326,10 @@ type ImplMeta struct {
 
 type ExprKind int
 
+func (ek ExprKind) LitterDump(w io.Writer) {
+	w.Write([]byte(" " + ekString[ek]))
+}
+
 const (
 	EKInvalid ExprKind = iota
 	EKStrLit
@@ -357,7 +361,46 @@ const (
 	EKLoop
 	EKFunc
 	EKTry
+	EKMust
+	EKResult
+	EKMaybe
 )
+
+var ekString = map[ExprKind]string{
+	EKInvalid:     "invalid",
+	EKStrLit:      "str",
+	EKIntLit:      "int",
+	EKFloatLit:    "float",
+	EKBoolLit:     "bool",
+	EKSliceLit:    "slice",
+	EKTupleLit:    "tuple",
+	EKBlock:       "block",
+	EKVarRef:      "var ref",
+	EKUnresolved:  "unresolved",
+	EKInfix:       "infix",
+	EKUnary:       "unary",
+	EKIf:          "if",
+	EKVarDecl:     "var decl",
+	EKAssign:      "assign",
+	EKReturn:      "return",
+	EKYield:       "yield",
+	EKBreak:       "break",
+	EKContinue:    "continue",
+	EKCall:        "call",
+	EKMember:      "member",
+	EKSubscript:   "subscript",
+	EKSliceRange:  "slice range",
+	EKTupleAccess: "tuple access",
+	EKSpread:      "spread",
+	EKSwitch:      "switch",
+	EKForIn:       "for in",
+	EKLoop:        "loop",
+	EKFunc:        "func",
+	EKTry:         "try",
+	EKMust:        "must",
+	EKResult:      "result",
+	EKMaybe:       "maybe",
+}
 
 type ExprID int
 
@@ -1062,6 +1105,12 @@ func (c *Context) collectExpr(
 			expr.DataB = int(c.collectExpr(elseScopeID, t.ElseValue))
 		}
 		return c.addExpr(expr)
+	case *ast.MustExpr:
+		expr := Expr{
+			Kind: EKMust,
+		}
+		expr.DataA = int(c.collectExpr(scope, t.Value))
+		return c.addExpr(expr)
 	case *ast.IdentifierExpr:
 		sid, ok := c.lookupIn(scope, c.Strings.intern(t.Value))
 		if !ok {
@@ -1215,6 +1264,26 @@ func (c *Context) collectExpr(
 			extra = append(extra, int(nameID), int(argExprID))
 		}
 		expr.DataA, expr.DataB = c.addExtra(extra)
+		return c.addExpr(expr)
+	case *ast.ResultExpr:
+		expr := Expr{
+			Kind: EKResult,
+		}
+		if t.IsError {
+			expr.DataA = 1
+		}
+		expr.DataB = int(c.collectExpr(scope, t.Value))
+		return c.addExpr(expr)
+	case *ast.MaybeExpr:
+		expr := Expr{
+			Kind: EKMaybe,
+		}
+		if t.IsNone {
+			expr.DataA = 1
+		}
+		if t.Value != nil {
+			expr.DataB = int(c.collectExpr(scope, t.Value))
+		}
 		return c.addExpr(expr)
 	case *ast.BlockExpr:
 		expr := Expr{
