@@ -2,12 +2,16 @@
 package hir2
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
+	"slices"
+	"strings"
+
 	"stellar/internal/ast"
 	"stellar/internal/loader"
-	"strings"
 )
 
 var stringInterner *StringInterner
@@ -87,6 +91,7 @@ type StringInterner struct {
 func (si *StringInterner) Get(id StringID) string {
 	return si.Strings[id]
 }
+
 func (si *StringInterner) intern(s string) StringID {
 	if id, ok := si.ByKey[s]; ok {
 		return id
@@ -107,46 +112,132 @@ func newStringInterner() *StringInterner {
 }
 
 type TypeInterner struct {
-	Types []*Type
-	ByKey map[string]TypeID
+	Types    []Type
+	Extra    []int
+	Fixed    map[Type]TypeID
+	Variadic map[uint64][]TypeID
+	seed     maphash.Seed
 }
 
-func (ti *TypeInterner) Get(id TypeID) *Type {
+func (ti *TypeInterner) Get(id TypeID) Type {
 	return ti.Types[id]
 }
-func (ti *TypeInterner) intern(key string, t *Type) TypeID {
-	if id, ok := ti.ByKey[key]; ok {
+
+func (ti *TypeInterner) internFixed(t Type) TypeID {
+	if id, ok := ti.Fixed[t]; ok {
 		return id
 	}
 
 	tid := TypeID(len(ti.Types))
-	t.ID = tid
 
 	ti.Types = append(ti.Types, t)
-	ti.ByKey[key] = tid
+	ti.Fixed[t] = tid
 
 	return tid
 }
 
+func (ti *TypeInterner) internVariadic(
+	kind TypeKind, items []int,
+) TypeID {
+	h := ti.hashVariadic(kind, items)
+
+	for _, candidateID := range ti.Variadic[h] {
+		candidateT := ti.Types[candidateID]
+		if candidateT.Kind == kind &&
+			slices.Equal(ti.Extra[candidateT.DataA:candidateT.DataB], items) {
+			return candidateID
+		}
+	}
+
+	start := len(ti.Extra)
+	ti.Extra = append(ti.Extra, len(items))
+	ti.Extra = append(ti.Extra, items...)
+
+	typ := Type{
+		Kind:  kind,
+		DataA: start,
+	}
+	id := TypeID(len(ti.Types))
+	ti.Types = append(ti.Types, typ)
+	ti.Variadic[h] = append(ti.Variadic[h], id)
+	return id
+}
+
+func (ti *TypeInterner) hashVariadic(
+	kind TypeKind, items []int,
+) uint64 {
+	var h maphash.Hash
+	h.SetSeed(ti.seed)
+
+	var buf []byte
+	binary.LittleEndian.PutUint32(buf[:], uint32(kind))
+	h.Write(buf[:])
+
+	for _, v := range items {
+		binary.LittleEndian.PutUint32(buf[:], uint32(v))
+		h.Write(buf[:])
+	}
+
+	return h.Sum64()
+}
+
 func newTypeInterner() *TypeInterner {
-	ti := &TypeInterner{}
-	ti.ByKey = map[string]TypeID{}
+	ti := &TypeInterner{
+		seed: maphash.MakeSeed(),
+	}
+	ti.Fixed = map[Type]TypeID{}
+	ti.Variadic = map[uint64][]TypeID{}
+
+	ti.internFixed(Type{Kind: TKInvalid})
+	ti.internFixed(Type{Kind: TKInt})
+	ti.internFixed(Type{Kind: TKFloat})
+	ti.internFixed(Type{Kind: TKStr})
+	ti.internFixed(Type{Kind: TKBool})
+	ti.internFixed(Type{Kind: TKVoid})
+	ti.internFixed(Type{Kind: TKSelf})
+
 	return ti
 }
 
 type TypeID int
+
+const (
+	TInvalid TypeID = iota
+	TInt
+	TFloat
+	TStr
+	TBool
+	TVoid
+	TSelf
+)
+
+const InvalidTypeID TypeID = -1
+
 type TypeKind uint8
 
 const (
 	TKInvalid TypeKind = iota
-	TKPrimitive
+	TKInt
+	TKStr
+	TKFloat
+	TKBool
+	TKVoid
+	TKResult
+	TKMaybe
 	TKStruct
+	TKEnum
 	TKInterface
+	TKAlias
+	TKFunc
+	TKSelf
+	TKTypeParam
+	TKSlice
+	TKTuple
 )
 
 type Type struct {
-	ID   TypeID
-	Kind TypeKind
+	Kind                TypeKind
+	DataA, DataB, DataC int
 }
 
 type SymbolID int
@@ -274,14 +365,6 @@ type TypeExpr struct {
 type FuncMetaID int
 
 const InvalidFuncMetaID FuncMetaID = -1
-
-type FuncMeta struct {
-	ID         FuncMetaID
-	BodyScope  ScopeID
-	TypeParams []SymbolID
-	Params     []SymbolID
-	ReturnType TypeExprID
-}
 
 type StructMetaID int
 
@@ -415,13 +498,15 @@ type Expr struct {
 
 type Context struct {
 	Strings *StringInterner
-	Types   *TypeInterner
+
+	Types       *TypeInterner
+	SymbolTypes []TypeID
+	ExprTypes   []TypeID
 
 	Symbols        []Symbol
 	Exprs          []Expr
 	TypeExprs      []TypeExpr
 	Extra          []int
-	FuncMetas      []FuncMeta
 	StructMetas    []StructMeta
 	InterfaceMetas []InterfaceMeta
 	EnumMetas      []EnumMeta
@@ -436,6 +521,13 @@ type Context struct {
 
 	PreludeModules []*loader.Module
 	UserModules    []*loader.Module
+}
+
+func (c *Context) getSymbolType(sid SymbolID) (TypeID, bool) {
+	if sid < 0 || int(sid) >= len(c.SymbolTypes) {
+		return InvalidTypeID, false
+	}
+	return c.SymbolTypes[sid], true
 }
 
 func (c *Context) enclosingTopLevelScope(
@@ -472,6 +564,7 @@ func (c *Context) addExpr(
 	id := ExprID(len(c.Exprs))
 	expr.ID = id
 	c.Exprs = append(c.Exprs, expr)
+	c.ExprTypes = append(c.ExprTypes, TInvalid)
 	return id
 }
 
@@ -502,12 +595,6 @@ func (c *Context) addStructMeta(
 	return id
 }
 
-func (c *Context) addFuncMeta(fm FuncMeta) FuncMetaID {
-	id := FuncMetaID(len(c.FuncMetas))
-	fm.ID = id
-	c.FuncMetas = append(c.FuncMetas, fm)
-	return id
-}
 func (c *Context) addInterfaceMeta(
 	im InterfaceMeta,
 ) InterfaceMetaID {
@@ -540,21 +627,26 @@ func (c *Context) addScope(sc *Scope) ScopeID {
 	c.Scopes = append(c.Scopes, sc)
 	return scid
 }
+
 func (c *Context) addSymbol(sym Symbol) SymbolID {
 	sid := SymbolID(len(c.Symbols))
 	sym.ID = sid
 	c.Symbols = append(c.Symbols, sym)
+	c.SymbolTypes = append(c.SymbolTypes, TInvalid)
 	return sid
 }
+
 func (c *Context) addModule(mod *Module) ModID {
 	mid := ModID(len(c.Modules))
 	mod.ID = mid
 	c.Modules = append(c.Modules, mod)
 	return mid
 }
+
 func (c *Context) mapModule(lmod *loader.Module, mod ModID) {
 	c.ModMap[lmod] = mod
 }
+
 func (c *Context) declareIn(
 	scid ScopeID, name StringID, sid SymbolID,
 ) {
@@ -596,25 +688,56 @@ func NewContext(
 		Scope: c.Universe,
 	})
 
-	buitlins := []string{
-		"int", "str", "float", "bool", "Result",
-		"Maybe", "void", "Self",
+	buitlins := []struct {
+		name string
+		t    TypeID
+	}{
+		{"int", TInt},
+		{"str", TStr},
+		{"float", TFloat},
+		{"bool", TBool},
+		{"void", TVoid},
+		{"Self", TSelf},
 	}
 	for _, bi := range buitlins {
-		n := c.Strings.intern(bi)
+		n := c.Strings.intern(bi.name)
+		sid := c.addSymbol(Symbol{
+			Name:         n,
+			Kind:         SKBuiltinType,
+			IsPublic:     true,
+			Scope:        c.Universe,
+			Module:       builtinMod,
+			TargetModule: NoModule,
+		})
 		c.declareIn(
 			c.Universe,
 			n,
-			c.addSymbol(Symbol{
-				Name:         n,
-				Kind:         SKBuiltinType,
-				IsPublic:     true,
-				Scope:        c.Universe,
-				Module:       builtinMod,
-				TargetModule: NoModule,
-			}),
+			sid,
 		)
+		c.SymbolTypes[sid] = bi.t
 	}
+
+	rname := c.Strings.intern("Result")
+	rsid := c.addSymbol(Symbol{
+		Name:         rname,
+		Kind:         SKBuiltinType,
+		IsPublic:     true,
+		Scope:        c.Universe,
+		Module:       builtinMod,
+		TargetModule: NoModule,
+	})
+	c.declareIn(c.Universe, rname, rsid)
+
+	mname := c.Strings.intern("Maybe")
+	msid := c.addSymbol(Symbol{
+		Name:         mname,
+		Kind:         SKBuiltinType,
+		IsPublic:     true,
+		Scope:        c.Universe,
+		Module:       builtinMod,
+		TargetModule: NoModule,
+	})
+	c.declareIn(c.Universe, mname, msid)
 
 	return c
 }
@@ -788,16 +911,16 @@ func (c *Context) collectFuncStmt(
 ) SymbolID {
 	sid := c.collectFuncSig(mod, scope, node, node.Signature)
 	sym := c.Symbols[sid]
-	meta := c.FuncMetas[FuncMetaID(sym.DataA)]
-	sym.DataB = int(c.collectExpr(meta.BodyScope, node.Body))
+	bodyScope := ScopeID(c.Extra[sym.DataA])
+	sym.DataC = int(c.collectExpr(bodyScope, node.Body))
 	c.Symbols[sid] = sym
 	return sid
 }
 
 func (c *Context) collectParams(
 	mod ModID, scope ScopeID, params []*ast.Parameter,
-) []SymbolID {
-	var out []SymbolID
+) []int {
+	var out []int
 	for _, p := range params {
 		pName := c.Strings.intern(p.Name)
 		sym := Symbol{
@@ -820,11 +943,13 @@ func (c *Context) collectParams(
 		}
 		sid := c.addSymbol(sym)
 		c.declareIn(scope, pName, sid)
-		out = append(out, sid)
+		out = append(out, int(sid))
 	}
 	return out
 }
 
+// extra data layout
+// [<scope id>, <return type id>, <tp count>, <param count>, <type params>..., <params>...]
 func (c *Context) collectFuncSig(
 	mod ModID, scope ScopeID, stmt *ast.FunctionStmt, sig *ast.FunctionSignature,
 ) SymbolID {
@@ -846,23 +971,26 @@ func (c *Context) collectFuncSig(
 
 	fScope := newScope(scope, SCKFunc)
 	fScopeID := c.addScope(fScope)
+	fSym.DataA, _ = c.addExtra([]int{int(fScopeID)})
 
-	meta := FuncMeta{
-		BodyScope: fScopeID,
-	}
 	if sig.ReturnType != nil {
-		meta.ReturnType = c.resolveTypeExpr(scope, sig.ReturnType)
+		rt := c.resolveTypeExpr(scope, sig.ReturnType)
+		c.addExtra([]int{int(rt)})
 	} else {
 		void := TypeExpr{
 			Kind:  TEKNamed,
 			DataA: int(c.Strings.intern("void")),
 			DataB: int(scope),
 		}
-		meta.ReturnType = c.addTypeExpr(void)
+		rt := c.addTypeExpr(void)
+		c.addExtra([]int{int(rt)})
 	}
 
+	c.addExtra([]int{len(sig.TypeParams), len(sig.Parameters)})
+
 	if stmt != nil {
-		for _, tp := range sig.TypeParams {
+		var typeParamIDs []int
+		for idx, tp := range sig.TypeParams {
 			tpName := c.Strings.intern(tp.Token.Literal)
 			sym := Symbol{
 				Name:         tpName,
@@ -870,19 +998,20 @@ func (c *Context) collectFuncSig(
 				Scope:        fScopeID,
 				Module:       mod,
 				TargetModule: NoModule,
+				DataA:        idx,
 			}
 			if tp.Bound != nil {
-				sym.DataA = int(c.resolveTypeExpr(fScopeID, tp.Bound))
+				sym.DataB = int(c.resolveTypeExpr(fScopeID, tp.Bound))
 			}
 			sid := c.addSymbol(sym)
 			c.declareIn(fScopeID, tpName, sid)
-			meta.TypeParams = append(meta.TypeParams, sid)
+			typeParamIDs = append(typeParamIDs, int(sid))
 		}
+		c.addExtra(typeParamIDs)
 	}
 
-	meta.Params = c.collectParams(mod, fScopeID, sig.Parameters)
-
-	fSym.DataA = int(c.addFuncMeta(meta))
+	paramIDs := c.collectParams(mod, fScopeID, sig.Parameters)
+	c.addExtra(paramIDs)
 
 	fsid := c.addSymbol(fSym)
 	c.declareIn(scope, name, fsid)
@@ -1063,25 +1192,28 @@ func (c *Context) collectExpr(
 		}
 		return c.addExpr(expr)
 	case *ast.FunctionExpr:
+		// data layout
+		// [scopeid, rt, pCount, p...]
 		expr := Expr{
 			Kind: EKFunc,
 		}
 		fScopeID := c.addScope(newScope(scope, SCKFunc))
-		meta := FuncMeta{
-			BodyScope: fScopeID,
-		}
+		expr.DataA, _ = c.addExtra([]int{int(fScopeID)})
 		if t.Signature.ReturnType != nil {
-			meta.ReturnType = c.resolveTypeExpr(scope, t.Signature.ReturnType)
+			rt := c.resolveTypeExpr(scope, t.Signature.ReturnType)
+			c.addExtra([]int{int(rt)})
 		} else {
 			void := TypeExpr{
 				Kind:  TEKNamed,
 				DataA: int(c.Strings.intern("void")),
 				DataB: int(scope),
 			}
-			meta.ReturnType = c.addTypeExpr(void)
+			rt := c.addTypeExpr(void)
+			c.addExtra([]int{int(rt)})
 		}
-		meta.Params = c.collectParams(NoModule, fScopeID, t.Signature.Parameters)
-		expr.DataA = int(c.addFuncMeta(meta))
+		c.addExtra([]int{len(t.Signature.Parameters)})
+		paramIDs := c.collectParams(NoModule, fScopeID, t.Signature.Parameters)
+		c.addExtra(paramIDs)
 		return c.addExpr(expr)
 	case *ast.TryExpr:
 		expr := Expr{
@@ -1304,9 +1436,22 @@ func (c *Context) collectExpr(
 func (c *Context) resolveTypeExpr(scope ScopeID, t ast.Type) TypeExprID {
 	switch t := t.(type) {
 	case *ast.NamedType:
+		// first, try to lookup the name as a type parameter
+		name := c.Strings.intern(t.Name)
+		sid, ok := c.lookupIn(scope, name)
+		if ok {
+			sym := c.Symbols[sid]
+			if sym.Kind == SKTypeParam {
+				te := TypeExpr{
+					Kind:  TEKGeneric,
+					DataA: sym.DataA,
+				}
+				return c.addTypeExpr(te)
+			}
+		}
 		te := TypeExpr{
 			Kind:  TEKNamed,
-			DataA: int(c.Strings.intern(t.Name)),
+			DataA: int(name),
 			DataB: int(scope),
 		}
 		return c.addTypeExpr(te)
@@ -1340,15 +1485,20 @@ func (c *Context) resolveTypeExpr(scope ScopeID, t ast.Type) TypeExprID {
 		te.DataA = int(c.resolveTypeExpr(scope, t.Value))
 		return c.addTypeExpr(te)
 	case *ast.FunctionType:
+		// [retType, paramCount, params...]
 		te := TypeExpr{
 			Kind: TEKFunc,
 		}
 		var extra []int
-		extra = append(extra, int(c.resolveTypeExpr(scope, t.ReturnType)))
+		extra = append(
+			extra,
+			int(c.resolveTypeExpr(scope, t.ReturnType)),
+			len(t.Parameters),
+		)
 		for _, p := range t.Parameters {
 			extra = append(extra, int(c.resolveTypeExpr(scope, p.Type)))
 		}
-		te.DataA, te.DataB = c.addExtra(extra)
+		te.DataA, _ = c.addExtra(extra)
 		return c.addTypeExpr(te)
 	default:
 		return NoTypeExpr
@@ -1478,6 +1628,109 @@ func (c *Context) pass1A() {
 	c.collectGroup(c.UserModules, c.Prelude)
 }
 
+func (c *Context) internNominalTypes() {
+	for _, sym := range c.Symbols {
+		switch sym.Kind {
+		case SKStruct:
+			typ := Type{Kind: TKStruct}
+			typ.DataA = int(sym.Module)
+			typ.DataB = int(sym.Name)
+			tid := c.Types.internFixed(typ)
+			c.SymbolTypes[sym.ID] = tid
+		case SKEnum:
+			typ := Type{Kind: TKEnum}
+			typ.DataA = int(sym.Module)
+			typ.DataB = int(sym.Name)
+			tid := c.Types.internFixed(typ)
+			c.SymbolTypes[sym.ID] = tid
+		case SKInterface:
+			typ := Type{Kind: TKInterface}
+			typ.DataA = int(sym.Module)
+			typ.DataB = int(sym.Name)
+			tid := c.Types.internFixed(typ)
+			c.SymbolTypes[sym.ID] = tid
+		case SKAlias:
+			typ := Type{Kind: TKAlias}
+			typ.DataA = int(sym.Module)
+			typ.DataB = int(sym.Name)
+			tid := c.Types.internFixed(typ)
+			c.SymbolTypes[sym.ID] = tid
+		}
+	}
+}
+
+func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
+	switch expr.Kind {
+	case TEKInvalid:
+		return InvalidTypeID
+	case TEKNamed:
+		sid, ok := c.lookupIn(ScopeID(expr.DataB), StringID(expr.DataA))
+		if !ok {
+			panic("Symbol not found!")
+		}
+		if tid, ok := c.getSymbolType(sid); ok {
+			return tid
+		} else {
+			panic("Type not found!")
+		}
+	case TEKGeneric:
+		typ := Type{
+			Kind:  TKTypeParam,
+			DataA: expr.DataA,
+		}
+		return c.Types.internFixed(typ)
+	case TEKSlice:
+		typ := Type{
+			Kind: TKSlice,
+		}
+		elExpr := c.TypeExprs[expr.DataA]
+		typ.DataA = int(c.internTypeExpr(elExpr))
+		return c.Types.internFixed(typ)
+	case TEKTuple:
+		start, end := expr.DataA, expr.DataA+expr.DataB
+		elements := c.Extra[start:end]
+		var elementIDs []int
+		for _, elExprID := range elements {
+			elExpr := c.TypeExprs[elExprID]
+			typID := c.internTypeExpr(elExpr)
+			elementIDs = append(elementIDs, int(typID))
+		}
+		return c.Types.internVariadic(TKTuple, elementIDs)
+	case TEKFunc:
+		// Data layout
+		// [retType, paramCount, params...]
+		var extra []int
+		returnTypeExpr := c.TypeExprs[c.Extra[expr.DataA]]
+		returnTypeID := c.internTypeExpr(returnTypeExpr)
+		paramCount := c.Extra[expr.DataA+1]
+		extra = append(extra, int(returnTypeID), paramCount)
+		for _, p := range c.Extra[expr.DataA+2 : expr.DataA+2+paramCount] {
+			pExpr := c.TypeExprs[p]
+			tid := c.internTypeExpr(pExpr)
+			extra = append(extra, int(tid))
+		}
+		return c.Types.internVariadic(TKFunc, extra)
+	}
+	return InvalidTypeID
+}
+
+func (c *Context) internFieldsAndFunctions() {
+	for _, sym := range c.Symbols {
+		switch sym.Kind {
+		case SKField:
+			typExpr := c.TypeExprs[TypeExprID(sym.DataA)]
+			tid := c.internTypeExpr(typExpr)
+			c.SymbolTypes[sym.ID] = tid
+		}
+	}
+}
+
+func (c *Context) pass2A() {
+	c.internNominalTypes()
+	c.internFieldsAndFunctions()
+}
+
 func (c *Context) Run() {
 	c.pass1A()
+	c.pass2A()
 }

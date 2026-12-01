@@ -14,11 +14,11 @@ func (c *Context) Dump() {
 	litter.Dump(c.Symbols)
 	litter.Dump(c.TypeExprs)
 	litter.Dump(c.Extra)
-	litter.Dump(c.FuncMetas)
 	litter.Dump(c.InterfaceMetas)
 	litter.Dump(c.EnumMetas)
 	litter.Dump(c.ImplMetas)
 	litter.Dump(c.Exprs)
+	litter.Dump(c.SymbolTypes)
 	// if len(c.Diags) > 0 {
 	// 	sorted := slices.Clone(c.Diags)
 	// 	slices.SortFunc(sorted, func(a, b *Diag) int {
