@@ -169,7 +169,7 @@ func (ti *TypeInterner) hashVariadic(
 	var h maphash.Hash
 	h.SetSeed(ti.seed)
 
-	var buf []byte
+	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], uint32(kind))
 	h.Write(buf[:])
 
@@ -1710,6 +1710,25 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 			extra = append(extra, int(tid))
 		}
 		return c.Types.internVariadic(TKFunc, extra)
+	case TEKMaybe:
+		elementExpr := c.TypeExprs[expr.DataA]
+		elemTypeID := c.internTypeExpr(elementExpr)
+		return c.Types.internFixed(Type{
+			Kind:  TKMaybe,
+			DataA: int(elemTypeID),
+		})
+	case TEKResult:
+		elementExpr := c.TypeExprs[expr.DataA]
+		elemTypeID := c.internTypeExpr(elementExpr)
+		return c.Types.internFixed(Type{
+			Kind:  TKResult,
+			DataA: int(elemTypeID),
+		})
+	case TEKSelf:
+		return c.Types.internFixed(Type{
+			Kind:  TKSelf,
+			DataA: expr.DataA,
+		})
 	}
 	return InvalidTypeID
 }
@@ -1721,6 +1740,32 @@ func (c *Context) internFieldsAndFunctions() {
 			typExpr := c.TypeExprs[TypeExprID(sym.DataA)]
 			tid := c.internTypeExpr(typExpr)
 			c.SymbolTypes[sym.ID] = tid
+		case SKFuncSig:
+			// [rt, pcount, p...]
+			// this should only be interface methods
+			var data []int
+			returnTypeExprID := c.Extra[sym.DataA+1]
+			typeParamCount := c.Extra[sym.DataA+2]
+			if typeParamCount != 0 {
+				panic("interface method with type params")
+			}
+			paramCount := c.Extra[sym.DataA+3]
+			paramIds := c.Extra[sym.DataA+4 : sym.DataA+4+paramCount]
+			returnTypeID := c.internTypeExpr(c.TypeExprs[returnTypeExprID])
+			data = append(
+				data,
+				int(returnTypeID),
+				paramCount,
+			)
+			for _, id := range paramIds {
+				paramSymbol := c.Symbols[id]
+				paramTypeExprID := paramSymbol.DataA
+				tid := c.internTypeExpr(c.TypeExprs[paramTypeExprID])
+				c.SymbolTypes[id] = tid
+				data = append(data, int(tid))
+			}
+			funcTypeID := c.Types.internVariadic(TKFunc, data)
+			c.SymbolTypes[sym.ID] = funcTypeID
 		}
 	}
 }
