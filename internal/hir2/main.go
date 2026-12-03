@@ -953,6 +953,7 @@ func (c *Context) collectParams(
 func (c *Context) collectFuncSig(
 	mod ModID, scope ScopeID, stmt *ast.FunctionStmt, sig *ast.FunctionSignature,
 ) SymbolID {
+	var extra []int
 	name := c.Strings.intern(sig.Name)
 	kind := SKFunc
 	if stmt == nil {
@@ -971,11 +972,11 @@ func (c *Context) collectFuncSig(
 
 	fScope := newScope(scope, SCKFunc)
 	fScopeID := c.addScope(fScope)
-	fSym.DataA, _ = c.addExtra([]int{int(fScopeID)})
+	extra = append(extra, int(fScopeID))
 
 	if sig.ReturnType != nil {
 		rt := c.resolveTypeExpr(scope, sig.ReturnType)
-		c.addExtra([]int{int(rt)})
+		extra = append(extra, int(rt))
 	} else {
 		void := TypeExpr{
 			Kind:  TEKNamed,
@@ -983,13 +984,12 @@ func (c *Context) collectFuncSig(
 			DataB: int(scope),
 		}
 		rt := c.addTypeExpr(void)
-		c.addExtra([]int{int(rt)})
+		extra = append(extra, int(rt))
 	}
 
-	c.addExtra([]int{len(sig.TypeParams), len(sig.Parameters)})
+	extra = append(extra, len(sig.TypeParams), len(sig.Parameters))
 
 	if stmt != nil {
-		var typeParamIDs []int
 		for idx, tp := range sig.TypeParams {
 			tpName := c.Strings.intern(tp.Token.Literal)
 			sym := Symbol{
@@ -1005,13 +1005,14 @@ func (c *Context) collectFuncSig(
 			}
 			sid := c.addSymbol(sym)
 			c.declareIn(fScopeID, tpName, sid)
-			typeParamIDs = append(typeParamIDs, int(sid))
+			extra = append(extra, int(sid))
 		}
-		c.addExtra(typeParamIDs)
 	}
 
 	paramIDs := c.collectParams(mod, fScopeID, sig.Parameters)
-	c.addExtra(paramIDs)
+	extra = append(extra, paramIDs...)
+
+	fSym.DataA, _ = c.addExtra(extra)
 
 	fsid := c.addSymbol(fSym)
 	c.declareIn(scope, name, fsid)
@@ -1766,6 +1767,8 @@ func (c *Context) internFieldsAndFunctions() {
 			}
 			funcTypeID := c.Types.internVariadic(TKFunc, data)
 			c.SymbolTypes[sym.ID] = funcTypeID
+		case SKFunc:
+			// [rt, tpCount, pCount, tps..., p...]
 		}
 	}
 }
