@@ -15,7 +15,6 @@ func (c *Context) Dump() {
 	litter.Dump(c.TypeExprs)
 	litter.Dump(c.Extra)
 	litter.Dump(c.InterfaceMetas)
-	litter.Dump(c.EnumMetas)
 	litter.Dump(c.ImplMetas)
 	litter.Dump(c.Exprs)
 	litter.Dump(c.SymbolTypes)
