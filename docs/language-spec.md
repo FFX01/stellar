@@ -384,6 +384,8 @@ impl Point {
   ```
 - The target is a concrete struct or enum, with no type arguments. `impl` on a built-in type
   (`impl []int`) is an error. The methods of built-in types come from the compiler (§10.2).
+- The target must be declared in the same module. An `impl` on a foreign type, a type
+  declared in another module, is an error, even when the type is `pub`.
 - A method can have type parameters (§3.8). `Self` in a method means the target type (§3.7).
 - A method is called with `value.method(args)`.
 - Static functions (no `self`) called as `Type.fn(...)` are needed **[provisional]**.
@@ -1285,7 +1287,8 @@ document yet. It must enforce all the rules below.
 - Parameter types and return types are required (§4.2).
 - A missing return is an error, and `return 1;` in a `void` function is an error (§4.2).
 - `self` is permitted only as the first parameter of a method, without a type (§4.3).
-- The target of `impl` is a concrete struct or enum. It cannot be a built-in type (§4.3).
+- The target of `impl` is a concrete struct or enum. It cannot be a built-in type, and it
+  cannot be a foreign type (§4.3).
 - A method and a field with the same name on one type are an error **[provisional]** (§4.3).
 - An initializer must agree with its annotation (§4.4).
 - Constants: rebinding a constant is an error (§4.6).
