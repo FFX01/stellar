@@ -399,6 +399,7 @@ type ImplMeta struct {
 	BodyScope  ScopeID
 	TargetType TypeExprID
 	Methods    []SymbolID
+	Module     ModID
 }
 
 type ExprKind int
@@ -506,6 +507,8 @@ type Context struct {
 	Extra          []int
 	InterfaceMetas []InterfaceMeta
 	ImplMetas      []ImplMeta
+	SymbolMembers  map[SymbolID][]int
+	TypeSymbols    map[TypeID]SymbolID
 
 	Modules []*Module
 	ModMap  map[*loader.Module]ModID
@@ -516,6 +519,8 @@ type Context struct {
 
 	PreludeModules []*loader.Module
 	UserModules    []*loader.Module
+
+	Resolving map[SymbolID]bool
 }
 
 func (c *Context) getSymbolType(sid SymbolID) (TypeID, bool) {
@@ -649,6 +654,9 @@ func NewContext(
 		PreludeModules: prelude,
 		UserModules:    userMods,
 		ModMap:         map[*loader.Module]ModID{},
+		Resolving:      map[SymbolID]bool{},
+		SymbolMembers:  map[SymbolID][]int{},
+		TypeSymbols:    map[TypeID]SymbolID{},
 	}
 
 	c.Types = newTypeInterner()
@@ -800,6 +808,10 @@ func (c *Context) collectStructDecl(
 	sym.DataB, _ = c.addExtra(fields)
 
 	sid := c.addSymbol(sym)
+	if _, ok := c.SymbolMembers[sid]; ok {
+		panic("redeclaration of struct type")
+	}
+	c.SymbolMembers[sid] = fields[1:]
 	c.declareIn(scid, name, sid)
 }
 
@@ -894,12 +906,22 @@ func (c *Context) collectEnumDecl(
 		sym.DataC = int(enumSymbolID)
 
 		sid := c.addSymbol(sym)
+		if _, ok := c.SymbolMembers[sid]; ok {
+			panic("redeclaration of variant symbol")
+		}
+		c.SymbolMembers[sid] = fieldSymbols[1:]
+
 		c.declareIn(eScopeID, sym.Name, sid)
 		variantSymbolIDs = append(variantSymbolIDs, int(sid))
 	}
 	sym.DataB, _ = c.addExtra(variantSymbolIDs)
 
 	sym.ID = enumSymbolID
+	if _, ok := c.SymbolMembers[enumSymbolID]; ok {
+		panic("redeclaration of enum")
+	}
+	c.SymbolMembers[enumSymbolID] = variantSymbolIDs[1:]
+
 	c.Symbols[enumSymbolID] = sym
 	c.declareIn(scope, name, enumSymbolID)
 }
@@ -1582,6 +1604,7 @@ func (c *Context) collectImplDecl(
 	meta := ImplMeta{
 		TargetType: target,
 		BodyScope:  implScopeID,
+		Module:     mod,
 	}
 
 	selfSymbol := Symbol{
@@ -1706,6 +1729,14 @@ func (c *Context) pass1A() {
 	c.collectGroup(c.UserModules, c.Prelude)
 }
 
+// only use when the value at `start` is the count of the proceeding values
+func (c *Context) getExtraRange(start int) []int {
+	count := c.Extra[start]
+	s := start + 1
+	e := start + count
+	return c.Extra[s:e]
+}
+
 func (c *Context) internNominalTypes() {
 	for _, sym := range c.Symbols {
 		switch sym.Kind {
@@ -1715,12 +1746,14 @@ func (c *Context) internNominalTypes() {
 			typ.DataB = int(sym.Name)
 			tid := c.Types.internFixed(typ)
 			c.SymbolTypes[sym.ID] = tid
+			c.TypeSymbols[tid] = sym.ID
 		case SKEnum:
 			typ := Type{Kind: TKEnum}
 			typ.DataA = int(sym.Module)
 			typ.DataB = int(sym.Name)
 			tid := c.Types.internFixed(typ)
 			c.SymbolTypes[sym.ID] = tid
+			c.TypeSymbols[tid] = sym.ID
 
 			variantStart := sym.DataB + 1
 			variantEnd := variantStart + c.Extra[sym.DataB]
@@ -1734,6 +1767,7 @@ func (c *Context) internNominalTypes() {
 			typ.DataB = int(sym.Name)
 			tid := c.Types.internFixed(typ)
 			c.SymbolTypes[sym.ID] = tid
+			c.TypeSymbols[tid] = sym.ID
 		}
 	}
 	for _, sym := range c.Symbols {
@@ -1766,6 +1800,11 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 			}
 			return c.internTypeExpr(c.TypeExprs[sym.DataA])
 		case SKAlias:
+			if c.Resolving[sym.ID] {
+				panic("recursive type alias")
+			}
+			c.Resolving[sym.ID] = true
+			defer delete(c.Resolving, sym.ID)
 			if sym.DataA != int(NoTypeExpr) {
 				return c.internTypeExpr(c.TypeExprs[sym.DataA])
 			}
@@ -1909,9 +1948,36 @@ func (c *Context) internValueTypes() {
 	}
 }
 
+func (c *Context) attachImpls() {
+	for _, impl := range c.ImplMetas {
+		targetTypeExpr := c.TypeExprs[impl.TargetType]
+		targetTypeID := c.internTypeExpr(targetTypeExpr)
+		typeSymbolID, ok := c.TypeSymbols[targetTypeID]
+		if !ok {
+			panic("type symbol not found")
+		}
+
+		typeSymbol := c.Symbols[typeSymbolID]
+		if typeSymbol.Module != impl.Module {
+			panic("no impls on foreign types")
+		}
+
+		if _, ok := c.SymbolMembers[typeSymbolID]; !ok {
+			c.SymbolMembers[typeSymbolID] = []int{}
+		}
+		for _, methodSymbolID := range impl.Methods {
+			c.SymbolMembers[typeSymbolID] = append(
+				c.SymbolMembers[typeSymbolID],
+				int(methodSymbolID),
+			)
+		}
+	}
+}
+
 func (c *Context) pass2A() {
 	// Nominal types first: const annotations can name them.
 	c.internNominalTypes()
+	c.attachImpls()
 	c.foldConstants()
 	c.internValueTypes()
 }
