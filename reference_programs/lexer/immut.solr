@@ -4,6 +4,7 @@ import local::log;
 type State struct {
     todos: []Todo
 }
+
 impl State {
     fn nextId(self: State) -> int {
         if self.todos.len() < 1 {
@@ -19,6 +20,8 @@ type Todo struct {
     title: str,
     status: Status
 }
+
+fn newTodo(title: str) -> Todo: Todo(id=0, title=title, status=Status.InProgress);
 
 type Status enum {
     InProgress,
