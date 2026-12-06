@@ -2,12 +2,13 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"stellar/internal/hir"
 	"stellar/internal/loader"
-	"strings"
+	"stellar/lib"
 )
 
 func main() {
@@ -15,27 +16,27 @@ func main() {
 		log.Fatal("No file provided")
 	}
 
+	preludeFS, err := fs.Sub(lib.PreludeFS, "prelude")
+	if err != nil {
+		log.Fatal(err)
+	}
+	preludeLoader := loader.New(preludeFS)
+	_, err = preludeLoader.Load(preludeFS, "main.solr", nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	path := os.Args[1]
-	root := filepath.Dir(path)
-	ld := loader.New(root)
-	if _, err := ld.Load(path, nil); err != nil {
+	userFS := os.DirFS(filepath.Dir(path))
+	ld := loader.New(userFS)
+	if _, err := ld.Load(userFS, filepath.Base(path), nil); err != nil {
 		log.Fatal(err)
 	}
 	for _, e := range ld.Errors {
 		fmt.Println(e)
 	}
 
-	universe := hir.NewUniverse()
-	done := map[*loader.Module]*hir.Module{}
-	for _, lm := range ld.Order {
-		deps := map[string]*hir.Module{}
-		for key, dep := range lm.Imports {
-			deps[key] = done[dep]
-		}
-		a := hir.NewAnalyzer(universe, strings.Join(lm.Path, "::"))
-		a.Run(lm.Program, deps)
-		done[lm] = a.Mod
-		fmt.Println("==", lm.File)
-		a.Dump()
-	}
+	ctx := hir.NewContext(preludeLoader.Order, ld.Order)
+	ctx.Run()
+	ctx.Dump()
 }

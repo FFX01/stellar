@@ -1,5 +1,5 @@
-/* Package hir2 */
-package hir2
+/* Package hir */
+package hir
 
 import (
 	"encoding/binary"
@@ -25,15 +25,15 @@ const (
 	OpSub                 // -
 	OpMul                 // *
 	OpDiv                 // /
-	OpMod
-	OpEq // ==
-	OpNeq
-	OpLt // <
-	OpLte
-	OpGt
-	OpGtE
-	OpAnd // and
-	OpOr  // or
+	OpMod                 // %
+	OpEq                  // ==
+	OpNeq                 // !=
+	OpLt                  // <
+	OpLte                 // <=
+	OpGt                  // >
+	OpGtE                 // >=
+	OpAnd                 // and
+	OpOr                  // or
 )
 
 var stringToBinaryOp = map[string]BinaryOp{
@@ -360,7 +360,7 @@ const (
 type TypeExpr struct {
 	ID   TypeExprID
 	Kind TypeExprKind
-	// Named/Generic: SymbolID
+	// Named/Generic: StringID
 	// slice/maybe/result: element TypeExprID
 	// tuple/func: start index in extra
 	DataA int

@@ -1,4 +1,4 @@
-package hir2
+package hir
 
 import (
 	"regexp"
@@ -19,6 +19,7 @@ func (c *Context) Dump() {
 	litter.Dump(c.Exprs)
 	litter.Dump(c.SymbolTypes)
 	litter.Dump(c.ConstValues)
+	litter.Dump(c.ExprTypes)
 	// if len(c.Diags) > 0 {
 	// 	sorted := slices.Clone(c.Diags)
 	// 	slices.SortFunc(sorted, func(a, b *Diag) int {

@@ -1,4 +1,4 @@
-package hir2
+package hir
 
 // This file folds package-level constants at compile time (spec section 4.6).
 //
@@ -85,7 +85,7 @@ func (c *Context) foldExpr(eid ExprID) (ConstValue, error) {
 		ref := c.Symbols[SymbolID(e.DataA)]
 		if ref.Kind != SKConst {
 			return ConstValue{}, fmt.Errorf(
-				"a constant initializer can use only literals, constants "+
+				"a constant initializer can use only literals, constants " +
 					"declared above, and the operators of section 9.1",
 			)
 		}
@@ -116,7 +116,7 @@ func (c *Context) foldExpr(eid ExprID) (ConstValue, error) {
 	}
 
 	return ConstValue{}, fmt.Errorf(
-		"calls, struct construction, enum variants, and control flow "+
+		"calls, struct construction, enum variants, and control flow " +
 			"are not allowed in a constant",
 	)
 }
