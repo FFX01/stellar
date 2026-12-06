@@ -215,8 +215,10 @@ const (
 	TSelf
 )
 
-const InvalidTypeID TypeID = -1
-const NoTypeID TypeID = -1
+const (
+	InvalidTypeID TypeID = -1
+	NoTypeID      TypeID = -1
+)
 
 type TypeKind uint8
 
@@ -267,6 +269,7 @@ const (
 	SKField
 	SKBuiltinType
 	SKSelfType
+	SKBinding
 )
 
 type Symbol struct {
@@ -494,6 +497,9 @@ type Context struct {
 	SymbolTypes []TypeID
 	ExprTypes   []TypeID
 
+	// ConstValues holds the folded value of each constant symbol.
+	ConstValues map[SymbolID]ConstValue
+
 	Symbols        []Symbol
 	Exprs          []Expr
 	TypeExprs      []TypeExpr
@@ -647,6 +653,7 @@ func NewContext(
 
 	c.Types = newTypeInterner()
 	c.Strings = newStringInterner()
+	c.ConstValues = map[SymbolID]ConstValue{}
 	stringInterner = c.Strings
 
 	universeScope := newScope(NoScope, SCKUniverse)
@@ -719,7 +726,7 @@ func (c *Context) createErrorSymbol(mod ModID) {
 	ename := c.Strings.intern("Error")
 	sym := Symbol{
 		Name:         ename,
-		Kind:         SKBuiltinType,
+		Kind:         SKStruct,
 		IsPublic:     true,
 		Scope:        c.Universe,
 		Module:       mod,
@@ -753,6 +760,9 @@ func (c *Context) createErrorSymbol(mod ModID) {
 	c.declareIn(c.Universe, ename, errSymbolID)
 }
 
+// DataA: scope id
+// DataB: extra index
+// extra layout: [fieldCount, fieldSymbols...]
 func (c *Context) collectStructDecl(
 	mid ModID, scid ScopeID, node *ast.TypeDeclStmt, def *ast.StructType,
 ) {
@@ -918,6 +928,7 @@ func (c *Context) collectTypeAliasStmt(
 		Module:       mod,
 		TargetModule: NoModule,
 		IsPublic:     node.IsPublic,
+		DataA:        int(NoTypeExpr),
 	}
 	sym.DataA = int(c.resolveTypeExpr(scope, node.Value))
 
@@ -1066,6 +1077,14 @@ func (c *Context) collectConst(
 		sym.DataA = int(c.resolveTypeExpr(scope, node.Type))
 	}
 
+	// Collect the initializer expression. foldConst computes the value
+	// in pass 2.
+	initID := InvalidExprID
+	if node.Value != nil {
+		initID = c.collectExpr(scope, node.Value)
+	}
+	sym.DataB = int(initID)
+
 	sid := c.addSymbol(sym)
 
 	c.declareIn(scope, name, sid)
@@ -1152,10 +1171,11 @@ func (c *Context) collectExpr(
 				name := c.Strings.intern(arm.Binding.Value)
 				sid := c.addSymbol(Symbol{
 					Name:         name,
-					Kind:         SKVar,
+					Kind:         SKBinding,
 					Scope:        armScopeID,
 					Module:       NoModule,
 					TargetModule: NoModule,
+					DataA:        patternExprID,
 				})
 				c.declareIn(armScopeID, name, sid)
 				bindingSymbolID = int(sid)
@@ -1174,18 +1194,31 @@ func (c *Context) collectExpr(
 		expr.DataA, expr.DataB = c.addExtra(extra)
 		return c.addExpr(expr)
 	case *ast.ForInExpr:
+		// DataA: loop scope id
+		// DataB: container expression id
+		// DataC: extra index
+		// extra layout:
+		//   [idxBindingSymbolID, valBindingSymbolID, bodyExprID]
 		expr := Expr{
-			Kind: EKForIn,
+			Kind:  EKForIn,
+			DataA: int(NoScope),
+			DataB: int(InvalidExprID),
+			DataC: -1,
 		}
 		loopScopeID := c.addScope(newScope(scope, SCKBlock))
-		expr.DataC = int(loopScopeID)
+		expr.DataA = int(loopScopeID)
+
+		if t.Container != nil {
+			expr.DataB = int(c.collectExpr(scope, t.Container))
+		}
+
 		idxSid := NoSymbol
 		valSid := NoSymbol
 		if t.IndexBinding.Literal != "_" {
 			name := c.Strings.intern(t.IndexBinding.Literal)
 			sid := c.addSymbol(Symbol{
 				Name:         name,
-				Kind:         SKVar,
+				Kind:         SKBinding,
 				Scope:        loopScopeID,
 				Module:       NoModule,
 				TargetModule: NoModule,
@@ -1197,7 +1230,7 @@ func (c *Context) collectExpr(
 			name := c.Strings.intern(t.ValueBinding.Literal)
 			sid := c.addSymbol(Symbol{
 				Name:         name,
-				Kind:         SKVar,
+				Kind:         SKBinding,
 				Scope:        loopScopeID,
 				Module:       NoModule,
 				TargetModule: NoModule,
@@ -1205,9 +1238,10 @@ func (c *Context) collectExpr(
 			c.declareIn(loopScopeID, name, sid)
 			valSid = sid
 		}
+
 		bodyExprID := c.collectExpr(loopScopeID, t.Body)
 		extra := []int{int(idxSid), int(valSid), int(bodyExprID)}
-		expr.DataA, expr.DataB = c.addExtra(extra)
+		expr.DataC, _ = c.addExtra(extra)
 		return c.addExpr(expr)
 	case *ast.ForWhileExpr:
 		expr := Expr{
@@ -1260,10 +1294,10 @@ func (c *Context) collectExpr(
 			if t.ErrName != "" {
 				sym := Symbol{
 					Name:         c.Strings.intern(t.ErrName),
-					Kind:         SKVar,
+					Kind:         SKBinding,
 					Scope:        elseScopeID,
-					Module:       -1,
-					TargetModule: -1,
+					Module:       NoModule,
+					TargetModule: NoModule,
 				}
 				sid := c.addSymbol(sym)
 				c.declareIn(elseScopeID, sym.Name, sid)
@@ -1725,11 +1759,17 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 		}
 
 		sym := c.Symbols[sid]
-		if sym.Kind == SKSelfType {
+		switch sym.Kind {
+		case SKSelfType:
 			if sym.DataA == int(NoTypeExpr) {
 				return TSelf
 			}
 			return c.internTypeExpr(c.TypeExprs[sym.DataA])
+		case SKAlias:
+			if sym.DataA != int(NoTypeExpr) {
+				return c.internTypeExpr(c.TypeExprs[sym.DataA])
+			}
+			return InvalidTypeID
 		}
 
 		if tid, ok := c.getSymbolType(sid); ok {
@@ -1794,7 +1834,6 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 
 // layout: [rt, tpCount, pCount, tps..., params...]
 func (c *Context) internFuncSig(sym Symbol) TypeID {
-
 	typeParamCount := c.Extra[sym.DataA+2]
 	paramCount := c.Extra[sym.DataA+3]
 
@@ -1850,7 +1889,7 @@ func (c *Context) internFuncSig(sym Symbol) TypeID {
 	return funcTypeID
 }
 
-func (c *Context) internFieldsAndFunctions() {
+func (c *Context) internValueTypes() {
 	for _, sym := range c.Symbols {
 		switch sym.Kind {
 		case SKField:
@@ -1859,13 +1898,43 @@ func (c *Context) internFieldsAndFunctions() {
 			c.SymbolTypes[sym.ID] = tid
 		case SKFuncSig, SKFunc:
 			c.internFuncSig(sym)
+		case SKVar:
+			if sym.DataA == int(NoTypeExpr) {
+				continue
+			}
+			typeExpr := c.TypeExprs[sym.DataA]
+			tid := c.internTypeExpr(typeExpr)
+			c.SymbolTypes[sym.ID] = tid
 		}
 	}
 }
 
 func (c *Context) pass2A() {
+	// Nominal types first: const annotations can name them.
 	c.internNominalTypes()
-	c.internFieldsAndFunctions()
+	c.foldConstants()
+	c.internValueTypes()
+}
+
+// foldConstants folds the initializers of the package-level constants.
+// Symbol IDs follow the source order, so a constant that refers to another
+// constant finds the folded value when the IDs go up in order. A forward
+// reference fails the lookup in ConstValues.
+func (c *Context) foldConstants() {
+	for i := range c.Symbols {
+		sid := SymbolID(i)
+		sym := c.Symbols[i]
+		if sym.Kind != SKConst {
+			continue
+		}
+		if err := c.foldConst(sid); err != nil {
+			panic(fmt.Sprintf(
+				"error in constant `%s`: %v",
+				c.Strings.Get(sym.Name),
+				err,
+			))
+		}
+	}
 }
 
 func (c *Context) Run() {
