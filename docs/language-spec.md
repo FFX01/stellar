@@ -2,7 +2,7 @@
 
 > This is the reference for the Stellar language: its syntax, its type system, and its
 > rules for values and bindings. It describes the language as decided on branch
-> `immutability` as of 2026-11-25.
+> `main` as of 2026-12-02.
 >
 > **Authority.** Where this document disagrees with `docs/design.md` or
 > `docs/value-semantics.md`, this document wins. Those two files are kept as the record of
@@ -20,23 +20,23 @@
 > Source files use the extension `.solr`. Reference programs live in `reference_programs/`.
 
 ## Contents
-1. Principles
-2. Lexical structure
-3. Types
-4. Declarations
-5. Values and bindings
-6. Expressions
-7. Statements
-8. Errors and absence
-9. Operators and conversions
-10. Built-in functions and methods
-11. Modules and visibility
-12. Concurrency
-13. Complete grammar
-14. Example programs
-15. Implementation status
-16. Open questions
-17. To do: planned features
+1. [Principles](#1-principles)
+2. [Lexical structure](#2-lexical-structure)
+3. [Types](#3-types)
+4. [Declarations](#4-declarations)
+5. [Values and bindings](#5-values-and-bindings)
+6. [Expressions](#6-expressions)
+7. [Statements](#7-statements)
+8. [Errors and absence](#8-errors-and-absence)
+9. [Operators and conversions](#9-operators-and-conversions)
+10. [Built-in functions and methods](#10-built-in-functions-and-methods)
+11. [Modules and visibility](#11-modules-and-visibility)
+12. [Concurrency](#12-concurrency)
+13. [Complete grammar](#13-complete-grammar)
+14. [Example programs](#14-example-programs)
+15. [Implementation status](#15-implementation-status)
+16. [Open questions](#16-open-questions)
+17. [To do: planned features](#17-to-do-planned-features)
 
 ---
 
@@ -53,17 +53,22 @@
 - **No implicit conversions.** `1 + 1.0` is a compile error.
 - **Visible change.** Each change of a variable is an assignment with the variable name on
   the left: `x = e;` or `x += e;`. Functions and methods never change their arguments.
-- **Structural interfaces.** A type satisfies an interface by having its methods.
-- **Phases.** Lexer, parser, checker, compiler. The parser records what was written, and
-  the checker enforces the rules in this document.
+- **Structural interfaces.** A type satisfies an interface by having its methods. The
+  signature of each method must match the signature in the interface (§3.7).
+- **Phases.** Lexer → parser → AST → HIR → compiler. The parser builds the AST, which
+  records what was written. The HIR phase (`internal/hir`) resolves names and types and
+  enforces the rules in this document. In this document, "the checker" is the HIR phase.
 
 ---
 
 ## 2. Lexical structure
 
 ### 2.1 Source text and comments
-- A source file is text. Identifiers and keywords are ASCII. The lexer currently reads bytes,
-  so non-ASCII characters are only safe inside strings and comments (see §17).
+- A source file is UTF-8 text **[not implemented]**. Version 1.0 of Stellar will read
+  source files as UTF-8. Identifiers and keywords are ASCII.
+- Now: the lexer reads bytes, so non-ASCII characters are only safe inside strings and
+  comments. A byte above 127 outside a string or comment gives one error token per byte, and
+  columns count bytes.
 - A comment starts with `//` and ends at the end of the line. There are no block comments.
 - Whitespace (space, tab, newline) separates tokens and is otherwise insignificant. Line
   breaks do **not** end a statement (see §7.1).
@@ -144,7 +149,7 @@ Writing `int! = Ok(1)` works too. `T?` has no such problem, because
 | `Result[T]` / `T!` | success with a `T`, or an error | none |
 | `Maybe[T]` / `T?` | `Some(x)` or `None()` | `None()` |
 | `fn(A, B) -> R` | function | none |
-| `Error` | built-in interface for error values | none |
+| `Error` | built-in struct for error values, with one field `msg: str` | none |
 
 There are no sized integers or floats. A program that needs another width builds it.
 
@@ -770,23 +775,25 @@ fn f() -> int {
 ## 8. Errors and absence
 
 ### 8.1 `Result`
-`Result[T]`, written `T!`, is either `Ok(value)` or `Err(error)`, where `error` implements
+`Result[T]`, written `T!`, is either `Ok(value)` or `Err(error)`, where `error` is an
 `Error`. It is used when an operation can **fail with a reason**. `void!` is a result with no
 payload: `Ok()`, `Err(e)`. A bare `Result`, with no type argument, means `Result[void]`, so
 `fn save() -> Result` and `fn save() -> void!` are the same. `Maybe` always needs its type
 argument.
 ```solr
 fn parseAge(s: str) -> int! {
-    if s == "" { return Err(Error("empty input")); }
+    if s == "" { return Err(Error(msg="empty input")); }
     return Ok(42);
 }
 ```
-`Error` is a built-in interface with one method:
+`Error` is a built-in struct with one field:
 ```solr
-type Error interface { fn error(self) -> str }
+type Error struct { pub msg: str }
 ```
-`Error("message")` creates a generic error **[provisional]**. A user type implements `Error`
-by having a method `fn error(self) -> str` in its `impl`.
+`Error(msg="message")` creates an error. As for each struct, the argument must have its name
+(§3.4). `Error` is not an interface. A user type cannot be an `Error`. Thus a `switch` on a
+`Result` can be exhaustive without a default arm. A program does not need type switches or
+error kinds. The compiler can attach more built-in methods to `Error`.
 
 ### 8.2 `Maybe`
 `Maybe[T]`, written `T?`, is either `Some(value)` or `None()`. It is used when a value may
@@ -887,7 +894,7 @@ All of it is **[provisional]**.
 |---|---|
 | `len(x)` | length of a slice or `str`, as `int` |
 | `int(x)`, `float(x)`, `str(x)` | conversions (§9.3) |
-| `Error(msg)` | creates an error (§8.1) |
+| `Error(msg=m)` | creates an error (§8.1) |
 
 ### 10.2 Slice and string methods
 Every method returns a new value. No method changes its receiver.
@@ -1118,7 +1125,7 @@ fn find(todos: []Todo, id: int) -> Todo! {
             return Ok(t);
         }
     }
-    return Err(Error("todo " + str(id) + " not found"));
+    return Err(Error(msg="todo " + str(id) + " not found"));
 }
 
 // `try` returns the error to the caller.
@@ -1210,13 +1217,13 @@ that the loop rebinds.
 
 ## 15. Implementation status
 
-This section gives the status on 2026-11-25. The lexer and parser are ahead of the checker.
+This section gives the status on 2026-12-05. The lexer and parser are ahead of the checker.
 
 ### 15.1 Checkers
-`internal/hir2` is the canonical checker. `internal/hir` and `internal/analyzer` are
-deprecated. `cmd/compile` still uses `internal/hir`.
+`internal/hir` is the canonical checker. The old `internal/analyzer` is removed.
+`cmd/compile` and `internal/compile` are kept as reference only.
 
-`internal/hir2` does only the first pass:
+`internal/hir` does two passes. The first pass collects names:
 - It collects the declarations of each module into scopes: types, struct fields, enum
   variants and their fields, interface methods, aliases, functions with their type
   parameters, bounds, and parameters, top-level constants, `impl` blocks, and imports.
@@ -1224,14 +1231,27 @@ deprecated. `cmd/compile` still uses `internal/hir`.
   `Maybe`, `void`, and `Self`.
 - The prelude module `lib/prelude/main.solr` declares `Stringable`. Each user module can see
   the public names of the prelude.
-- In a function body, it records literals, names, unary and binary operators, `if`, and
-  blocks. It records each name as resolved or unresolved. It does not record statements.
-- It records type expressions by name. It does not resolve them to types.
-- It reports no errors. A name that is declared two times in one scope stops the checker
-  with a Go panic.
+- In a function body, it records all expressions and statements. It records each name as
+  resolved or unresolved.
+- It records type expressions by name.
+
+The second pass resolves types. This pass is not complete:
+- It makes a type for each struct, enum, interface, and alias. `Error` is a struct.
+- It resolves the types of struct fields, enum variant fields, interface method
+  signatures, function signatures, and alias targets.
+- It folds the package-level constants (§4.6) and records the folded value of each.
+- It does not resolve the types of expressions.
+
+`internal/hir` reports no other errors. These conditions stop the checker with a Go panic:
+- A name that is declared two times in one scope.
+- A positional argument after a named argument.
+- A type name that does not resolve in the second pass.
+- An interface method with type parameters.
+- A constant initializer that is not a compile-time constant (§4.6).
 
 ### 15.2 Rules that the checker does not enforce
-`internal/hir2` enforces no rule of this document yet. It must enforce all the rules below.
+`internal/hir` enforces the constant rules of §4.6. It enforces no other rule of this
+document yet. It must enforce all the rules below.
 
 **Names and scopes**
 - Built-in names cannot be redeclared or shadowed (§2.2).
@@ -1268,8 +1288,7 @@ deprecated. `cmd/compile` still uses `internal/hir`.
 - The target of `impl` is a concrete struct or enum. It cannot be a built-in type (§4.3).
 - A method and a field with the same name on one type are an error **[provisional]** (§4.3).
 - An initializer must agree with its annotation (§4.4).
-- Constants: the type, an initializer that is constant, the declaration order, evaluation by
-  the compiler, division by zero, and overflow (§4.6).
+- Constants: rebinding a constant is an error (§4.6).
 
 **Values and bindings**
 - Parameters, constants, `for` bindings, `as` bindings, and parent variables in a closure
@@ -1295,7 +1314,7 @@ deprecated. `cmd/compile` still uses `internal/hir`.
 - The permitted expression statements, and unreachable code (§7.2).
 
 **Errors and absence**
-- The types of `Ok`, `Err`, `Some`, and `None`. The value of `Err` implements `Error` (§8.1,
+- The types of `Ok`, `Err`, `Some`, and `None`. The value of `Err` is an `Error` (§8.1,
   §8.2).
 - `try` is permitted only in a function that returns a `Result`. The `else` block yields a
   value or leaves (§8.3).
@@ -1313,7 +1332,8 @@ deprecated. `cmd/compile` still uses `internal/hir`.
 | Feature | Status |
 |---|---|
 | Fixed arrays `[N]T`, map literals | See §3.3, §2.4, and §17. |
-| Other integer bases, `_` in numbers, `'` characters, non-ASCII source | See §17. |
+| Other integer bases, `_` in numbers, `'` characters | See §17. |
+| UTF-8 source | See §2.1. |
 | `actor fn` | `actor` is an ordinary identifier. There is no keyword and no parse rule. |
 | `is` in `switch` arms | **[open]** as a feature. |
 
@@ -1405,12 +1425,6 @@ current behavior is noted for each one, so a program doesn't depend on it by acc
 **Characters**
 - A character type and single-quoted literals (`'a'`).
 - Now: `'` is a lexer error, and indexing a `str` gives a one-character `str` (§6.7).
-
-**Non-ASCII source**
-- The lexer is being considered for conversion from bytes to runes, so that columns count
-  characters and non-ASCII text outside of strings and comments is handled.
-- Now: a byte above 127 outside a string or comment gives one error token per byte, and
-  columns count bytes. Inside strings and comments it passes through unchanged.
 
 **Others already listed in the open questions (§16)**
 - Fixed-length arrays and the map type.

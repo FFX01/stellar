@@ -10,8 +10,8 @@ sentences.
 ## B
 
 **binding** — A name and the value it points to in a scope. A `var` binding
-can be rebound. A parameter, a package-level constant, a `for` binding, and
-an `as` binding cannot (spec §5.1).
+can be rebound. A parameter, a package-level constant, a `for` binding,
+an `as` binding, and the error binding of `try` cannot (spec §5.1, §8.3).
 
 ## C
 
