@@ -366,6 +366,8 @@ type TypeExpr struct {
 	DataA int
 	// generic/tuple/func: count of items in extra
 	DataB int
+	// named type parent module
+	DataC int
 }
 
 type FuncMetaID int
@@ -756,6 +758,7 @@ func (c *Context) createErrorSymbol(mod ModID) {
 		Kind:  TEKNamed,
 		DataA: int(c.Strings.intern("str")),
 		DataB: int(scid),
+		DataC: int(NoModule),
 	}))
 	fieldSymbolID := c.addSymbol(fieldSymbol)
 	c.declareIn(scid, fieldSymbol.Name, fieldSymbolID)
@@ -987,6 +990,7 @@ func (c *Context) collectParams(
 				Kind:  TEKNamed,
 				DataA: int(c.Strings.intern("Self")),
 				DataB: int(scope),
+				DataC: int(NoModule),
 			}
 			teid := c.addTypeExpr(texpr)
 			sym.DataA = int(teid)
@@ -1057,6 +1061,7 @@ func (c *Context) collectFuncSig(
 			Kind:  TEKNamed,
 			DataA: int(c.Strings.intern("void")),
 			DataB: int(fScopeID),
+			DataC: int(NoModule),
 		}
 		returnTypeExprID = c.addTypeExpr(void)
 	}
@@ -1295,6 +1300,7 @@ func (c *Context) collectExpr(
 				Kind:  TEKNamed,
 				DataA: int(c.Strings.intern("void")),
 				DataB: int(scope),
+				DataC: int(NoModule),
 			}
 			rt := c.addTypeExpr(void)
 			data = append(data, int(rt))
@@ -1533,6 +1539,24 @@ func (c *Context) resolveTypeExpr(scope ScopeID, t ast.Type) TypeExprID {
 			Kind:  TEKNamed,
 			DataA: int(name),
 			DataB: int(scope),
+			DataC: int(NoModule),
+		}
+		if len(t.Path) > 0 {
+			if len(t.Path) > 1 {
+				panic(fmt.Errorf(
+					"qualified type paths must have at most one element",
+				))
+			}
+			modName := c.Strings.intern(t.Path[0])
+			modSymbolID, ok := c.lookupIn(scope, modName)
+			if !ok {
+				panic(fmt.Errorf(
+					"module with name `%s` not found",
+					t.Path[0],
+				))
+			}
+			modSymbol := c.Symbols[modSymbolID]
+			te.DataC = int(modSymbol.TargetModule)
 		}
 		return c.addTypeExpr(te)
 	case *ast.SliceType:
@@ -1599,6 +1623,14 @@ func (c *Context) collectImplDecl(
 	mod ModID, scope ScopeID, node *ast.ImplDeclStmt,
 ) {
 	target := c.resolveTypeExpr(scope, node.Target)
+	targetTypeExpr := c.TypeExprs[target]
+	if targetTypeExpr.DataC != int(NoModule) && targetTypeExpr.DataC != int(mod) {
+		panic(fmt.Errorf(
+			"cannot implement foreign type `%s`",
+			c.Strings.Get(StringID(targetTypeExpr.DataA)),
+		))
+	}
+
 	implScope := newScope(scope, SCKType)
 	implScopeID := c.addScope(implScope)
 	meta := ImplMeta{
@@ -1785,6 +1817,10 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 		return InvalidTypeID
 	case TEKNamed:
 		sid, ok := c.lookupIn(ScopeID(expr.DataB), StringID(expr.DataA))
+		if !ok && expr.DataC != int(NoModule) {
+			mod := c.Modules[expr.DataC]
+			sid, ok = c.lookupIn(mod.Scope, StringID(expr.DataA))
+		}
 		if !ok {
 			id := expr.ID
 			litter.Dump(c.TypeExprs[id])
