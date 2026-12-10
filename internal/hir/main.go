@@ -193,6 +193,7 @@ func newTypeInterner() *TypeInterner {
 	ti.Variadic = map[uint64][]TypeID{}
 
 	ti.internFixed(Type{Kind: TKInvalid})
+	ti.internFixed(Type{Kind: TKNever})
 	ti.internFixed(Type{Kind: TKInt})
 	ti.internFixed(Type{Kind: TKFloat})
 	ti.internFixed(Type{Kind: TKStr})
@@ -207,6 +208,7 @@ type TypeID int
 
 const (
 	TInvalid TypeID = iota
+	TNever
 	TInt
 	TFloat
 	TStr
@@ -217,13 +219,15 @@ const (
 
 const (
 	InvalidTypeID TypeID = -1
-	NoTypeID      TypeID = -1
+	TUnresolved   TypeID = -2
+	NoTypeID      TypeID = -3
 )
 
 type TypeKind uint8
 
 const (
 	TKInvalid TypeKind = iota
+	TKNever
 	TKInt
 	TKStr
 	TKFloat
@@ -1151,23 +1155,23 @@ func (c *Context) collectExpr(
 		expr := Expr{
 			Kind: EKSliceLit,
 		}
-		var extra []int
+		extra := []int{len(t.Elements)}
 		for _, expr := range t.Elements {
 			exprID := c.collectExpr(scope, expr)
 			extra = append(extra, int(exprID))
 		}
-		expr.DataA, expr.DataB = c.addExtra(extra)
+		expr.DataA, _ = c.addExtra(extra)
 		return c.addExpr(expr)
 	case *ast.TupleLiteral:
 		expr := Expr{
 			Kind: EKTupleLit,
 		}
-		var extra []int
+		extra := []int{len(t.Elements)}
 		for _, el := range t.Elements {
 			exprID := c.collectExpr(scope, el)
 			extra = append(extra, int(exprID))
 		}
-		expr.DataA, expr.DataB = c.addExtra(extra)
+		expr.DataA, _ = c.addExtra(extra)
 		return c.addExpr(expr)
 	case *ast.SpreadExpr:
 		expr := Expr{
@@ -1520,11 +1524,11 @@ func (c *Context) collectExpr(
 		}
 		exprScopeID := c.addScope(newScope(scope, SCKBlock))
 		expr.DataC = int(exprScopeID)
-		var extra []int
+		extra := []int{len(t.Statements)}
 		for _, n := range t.Statements {
 			extra = append(extra, int(c.collectExpr(exprScopeID, n)))
 		}
-		expr.DataA, expr.DataB = c.addExtra(extra)
+		expr.DataA, _ = c.addExtra(extra)
 		return c.addExpr(expr)
 	}
 	return InvalidExprID
@@ -2036,6 +2040,151 @@ func (c *Context) foldConstants() {
 				err,
 			))
 		}
+	}
+}
+
+func (c *Context) resolveExprType(expr Expr) TypeID {
+	switch expr.Kind {
+	case EKStrLit:
+		return TStr
+	case EKIntLit:
+		return TInt
+	case EKFloatLit:
+		return TFloat
+	case EKBoolLit:
+		return TBool
+	case EKSliceLit:
+		length := c.Extra[expr.DataA]
+		if length < 1 {
+			return TUnresolved
+		}
+		elementExprIDs := c.getExtraRange(expr.DataA)
+
+		elementTypeID := TUnresolved
+		for _, elementExprID := range elementExprIDs {
+			if elementTypeID == TUnresolved {
+				elementTypeID = c.ExprTypes[elementExprID]
+			} else {
+				if c.ExprTypes[elementExprID] != elementTypeID {
+					panic(fmt.Errorf(
+						"type %d != type %d",
+						c.ExprTypes[elementExprID],
+						elementTypeID,
+					))
+				}
+			}
+		}
+
+		return c.Types.internFixed(Type{
+			Kind:  TKSlice,
+			DataA: int(elementTypeID),
+		})
+	case EKTupleLit:
+		extra := []int{c.Extra[expr.DataA]}
+		memberExprs := c.getExtraRange(expr.DataA)
+		for _, memberExprID := range memberExprs {
+			extra = append(extra, int(c.ExprTypes[memberExprID]))
+		}
+		return c.Types.internVariadic(TKTuple, extra)
+	case EKBlock:
+		return c.getBlockType(expr)
+	case EKBreak, EKContinue, EKReturn:
+		return TNever
+	case EKVarRef:
+		return c.SymbolTypes[expr.DataA]
+	case EKUnresolved:
+		sid, ok := c.lookupIn(ScopeID(expr.DataB), StringID(expr.DataA))
+		if !ok {
+			panic(fmt.Errorf(
+				"`%s` not found",
+				c.Strings.Get(StringID(expr.DataB)),
+			))
+		}
+		return c.SymbolTypes[sid]
+	case EKInfix:
+		// during type checking we will need a table of allowed type kinds
+		// for each operator. prevents `struct + struct`, etc.
+		lhsType := c.ExprTypes[expr.DataA]
+		rhsType := c.ExprTypes[expr.DataB]
+		opTypeID := getResultTypeForBinaryOp(BinaryOp(expr.Op))
+		if opTypeID == NoTypeID {
+			return c.unifyTypes(lhsType, rhsType)
+		} else {
+			return opTypeID
+		}
+	case EKUnary:
+		valueTypeID := c.ExprTypes[expr.DataA]
+		switch expr.DataB {
+		case int(OpNot):
+			if valueTypeID != TBool {
+				panic("not operator on non bool operand")
+			}
+			return TBool
+		case int(OpNeg):
+			if valueTypeID != TInt && valueTypeID != TFloat {
+				panic("neg operator on non-numeric operand")
+			}
+			return valueTypeID
+		default:
+			panic("unknown operator")
+		}
+	default:
+		return TInvalid
+	}
+}
+
+func getResultTypeForBinaryOp(op BinaryOp) TypeID {
+	switch op {
+	case OpAdd, OpSub, OpMul, OpDiv, OpMod:
+		return NoTypeID
+	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGtE, OpAnd, OpOr:
+		return TBool
+	default:
+		return TInvalid
+	}
+}
+
+func (c *Context) getBlockType(expr Expr) TypeID {
+	if expr.Kind != EKBlock {
+		panic("not a block kind")
+	}
+	stmtExprIDs := c.getExtraRange(expr.DataA)
+	for _, stmtExprID := range stmtExprIDs {
+		stmtExpr := c.Exprs[stmtExprID]
+		if stmtExpr.Kind == EKYield {
+			return c.ExprTypes[stmtExprID]
+		}
+		if c.ExprTypes[stmtExprID] == TNever {
+			return TNever
+		}
+	}
+	return TVoid
+}
+
+func (c *Context) unifyTypes(types ...TypeID) TypeID {
+	result := TInvalid
+	for _, t := range types {
+		switch {
+		case t == TNever:
+			continue
+		case result == TInvalid:
+			result = t
+			continue
+		case result != t:
+			return TInvalid
+		}
+	}
+	if result == TInvalid {
+		return TVoid
+	}
+	return result
+}
+
+// intern types for expressions
+func (c *Context) pass3() {
+	for id, expr := range c.Exprs {
+		tid := c.resolveExprType(expr)
+		c.ExprTypes[id] = tid
 	}
 }
 
