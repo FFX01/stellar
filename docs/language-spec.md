@@ -107,7 +107,7 @@ identifier, so a program can use it as a name.
 | Bool | `true`, `false` | |
 | Sequence | `[1, 2, 3]`, `[]` | Type comes from context or from its elements (§3.3). |
 | Map | `["a": 1]`, `[:]` | **[open]** (a `Map` type is not specified yet). |
-| Tuple | `#(1, "a")`, `#()` | Fixed size. The elements can have different types (§3.6). |
+| Tuple | `#(1, "a")` | Fixed size, at least one element. The elements can have different types (§3.6). |
 
 String interpolation and format strings are **[open]**.
 
@@ -233,14 +233,14 @@ type Action enum {
 ### 3.6 Tuples
 Tuples are fixed-size and immutable. The elements can have different types.
 ```solr
-var e = #();                       // empty
 var one = #(1);                    // one element
 var t: (int, str) = #(1, "hello"); // type syntax is (A, B)
 var n = #(2, #(1, 2));             // nested
 ```
 - A tuple literal starts with the `#(` token. `#` alone is a lexer error.
-- In a type position, `(A, B)` is a tuple type. `()` is the empty tuple type and `(A)` is a
-  tuple type with one element. Types have no grouping parentheses.
+- In a type position, `(A, B)` is a tuple type and `(A)` is a tuple type with one
+  element. Types have no grouping parentheses.
+- Empty tuples are not allowed. `#()` and `()` are errors.
 - The parser accepts tuple literals and tuple types. Type checking is **[not implemented]**.
 - Element access uses a dot and an integer literal: `t.0`, `t.1`. Nested access is `t.1.0`.
   The index is always a literal, so the checker can reject an index that is out of range.
