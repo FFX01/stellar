@@ -1382,7 +1382,10 @@ func (c *Context) collectExpr(
 		return c.addExpr(expr)
 	case *ast.IfExpr:
 		expr := Expr{
-			Kind: EKIf,
+			Kind:  EKIf,
+			DataA: int(InvalidExprID),
+			DataB: int(InvalidExprID),
+			DataC: int(InvalidExprID),
 		}
 		expr.DataA = int(c.collectExpr(scope, t.Condition))
 		thenScopeID := c.addScope(newScope(scope, SCKBlock))
@@ -1453,24 +1456,27 @@ func (c *Context) collectExpr(
 		return c.addExpr(expr)
 	case *ast.SubscriptExpr:
 		expr := Expr{
-			Kind: EKSubscript,
+			Kind:  EKSubscript,
+			DataA: int(InvalidExprID),
+			DataB: int(InvalidExprID),
+			DataC: int(InvalidExprID),
 		}
 		expr.DataA = int(c.collectExpr(scope, t.Receiver))
-		expr.DataB = int(c.collectExpr(scope, t.Argument))
+		switch argT := t.Argument.(type) {
+		case *ast.SliceExpr:
+			expr.Kind = EKSliceRange
+			if argT.Start != nil {
+				expr.DataB = int(c.collectExpr(scope, argT.Start))
+			}
+			if argT.End != nil {
+				expr.DataC = int(c.collectExpr(scope, argT.End))
+			}
+		default:
+			expr.DataB = int(c.collectExpr(scope, t.Argument))
+		}
 		return c.addExpr(expr)
 	case *ast.SliceExpr:
-		expr := Expr{
-			Kind:  EKSliceRange,
-			DataA: -1,
-			DataB: -1,
-		}
-		if t.Start != nil {
-			expr.DataA = int(c.collectExpr(scope, t.Start))
-		}
-		if t.End != nil {
-			expr.DataB = int(c.collectExpr(scope, t.End))
-		}
-		return c.addExpr(expr)
+		panic("slice expression only valid in subscript")
 	case *ast.TupleAccessExpr:
 		expr := Expr{
 			Kind: EKTupleAccess,
@@ -1482,8 +1488,8 @@ func (c *Context) collectExpr(
 		expr := Expr{
 			Kind: EKCall,
 		}
-		expr.DataC = int(c.collectExpr(scope, t.Left))
-		var extra []int
+		expr.DataA = int(c.collectExpr(scope, t.Left))
+		extra := []int{len(t.Args)}
 		seenName := false
 		for _, arg := range t.Args {
 			nameID := InvalidStringID
@@ -1496,7 +1502,7 @@ func (c *Context) collectExpr(
 			argExprID := c.collectExpr(scope, arg.Value)
 			extra = append(extra, int(nameID), int(argExprID))
 		}
-		expr.DataA, expr.DataB = c.addExtra(extra)
+		expr.DataB, _ = c.addExtra(extra)
 		return c.addExpr(expr)
 	case *ast.ResultExpr:
 		expr := Expr{
@@ -1769,7 +1775,7 @@ func (c *Context) pass1A() {
 func (c *Context) getExtraRange(start int) []int {
 	count := c.Extra[start]
 	s := start + 1
-	e := start + count
+	e := s + count
 	return c.Extra[s:e]
 }
 
@@ -2080,7 +2086,7 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 			DataA: int(elementTypeID),
 		})
 	case EKTupleLit:
-		extra := []int{c.Extra[expr.DataA]}
+		extra := []int{}
 		memberExprs := c.getExtraRange(expr.DataA)
 		for _, memberExprID := range memberExprs {
 			extra = append(extra, int(c.ExprTypes[memberExprID]))
@@ -2128,6 +2134,79 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		default:
 			panic("unknown operator")
 		}
+	case EKIf:
+		if expr.DataC == int(InvalidExprID) {
+			return TVoid
+		}
+		thenType := c.ExprTypes[expr.DataB]
+		elseType := c.ExprTypes[expr.DataC]
+		return c.unifyTypes(thenType, elseType)
+	case EKVarDecl:
+		if c.SymbolTypes[expr.DataA] == TInvalid {
+			c.SymbolTypes[expr.DataA] = c.ExprTypes[expr.DataB]
+		}
+		return TVoid
+	case EKAssign:
+		return TVoid
+	case EKYield:
+		return c.ExprTypes[expr.DataA]
+	case EKCall:
+		calleeTypeID := c.ExprTypes[expr.DataA]
+		if calleeTypeID == TInvalid || calleeTypeID == TUnresolved {
+			return calleeTypeID
+		}
+		calleeType := c.Types.Types[calleeTypeID]
+		switch calleeType.Kind {
+		case TKFunc:
+			return TypeID(c.Types.Extra[calleeType.DataA])
+		case TKStruct, TKEnum:
+			return calleeTypeID
+		default:
+			panic("invalid lhs in call expr")
+		}
+	case EKMember:
+		containerExprTypeID := c.ExprTypes[expr.DataA]
+		symbolID := c.TypeSymbols[containerExprTypeID]
+		symbolMembers, ok := c.SymbolMembers[symbolID]
+		if !ok {
+			panic("symbol has no members")
+		}
+		for _, sid := range symbolMembers {
+			if c.Symbols[sid].Name == StringID(expr.DataB) {
+				return c.SymbolTypes[sid]
+			}
+		}
+		panic("member not found")
+	case EKSubscript:
+		receiverTypeID := c.ExprTypes[expr.DataA]
+		receiverType := c.Types.Types[receiverTypeID]
+		if receiverType.Kind != TKSlice {
+			panic("subscript on non-slice type")
+		}
+		return TypeID(receiverType.DataA)
+	case EKSliceRange:
+		receiverTypeID := c.ExprTypes[expr.DataA]
+		receiverType := c.Types.Types[receiverTypeID]
+		if receiverType.Kind != TKSlice {
+			panic("slice range on non-slice type")
+		}
+		return c.ExprTypes[expr.DataA]
+	case EKTupleAccess:
+		tupleTypeID := c.ExprTypes[expr.DataA]
+		tupleType := c.Types.Types[tupleTypeID]
+		index := expr.DataB
+		if tupleType.Kind != TKTuple {
+			panic("tuple access on non-tuple")
+		}
+		if index < 0 {
+			panic("negative tuple access")
+		}
+		memberCount := c.Types.Extra[tupleType.DataA]
+		if index+1 > memberCount {
+			panic("tuple access our of range")
+		}
+		extraIdx := tupleType.DataA + 1 + index
+		return TypeID(c.Types.Extra[extraIdx])
 	default:
 		return TInvalid
 	}
@@ -2191,4 +2270,5 @@ func (c *Context) pass3() {
 func (c *Context) Run() {
 	c.pass1A()
 	c.pass2A()
+	c.pass3()
 }
