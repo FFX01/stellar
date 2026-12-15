@@ -250,6 +250,15 @@ type Type struct {
 	DataA, DataB, DataC int
 }
 
+type BindingKind int
+
+const (
+	BKSwitch BindingKind = iota
+	BKForIndex
+	BKForValue
+	BKTryError
+)
+
 type SymbolID int
 
 const NoSymbol SymbolID = -1
@@ -772,6 +781,7 @@ func (c *Context) createErrorSymbol(mod ModID) {
 	sym.DataB, _ = c.addExtra(data)
 
 	errSymbolID := c.addSymbol(sym)
+	c.SymbolMembers[errSymbolID] = []int{int(fieldSymbolID)}
 	c.declareIn(c.Universe, ename, errSymbolID)
 }
 
@@ -1207,6 +1217,8 @@ func (c *Context) collectExpr(
 					Module:       NoModule,
 					TargetModule: NoModule,
 					DataA:        patternExprID,
+					DataB:        expr.DataC,
+					DataC:        int(BKSwitch),
 				})
 				c.declareIn(armScopeID, name, sid)
 				bindingSymbolID = int(sid)
@@ -1253,6 +1265,9 @@ func (c *Context) collectExpr(
 				Scope:        loopScopeID,
 				Module:       NoModule,
 				TargetModule: NoModule,
+				DataA:        -1,
+				DataB:        -1,
+				DataC:        int(BKForIndex),
 			})
 			c.declareIn(loopScopeID, name, sid)
 			idxSid = sid
@@ -1265,6 +1280,9 @@ func (c *Context) collectExpr(
 				Scope:        loopScopeID,
 				Module:       NoModule,
 				TargetModule: NoModule,
+				DataA:        expr.DataB,
+				DataB:        -1,
+				DataC:        int(BKForValue),
 			})
 			c.declareIn(loopScopeID, name, sid)
 			valSid = sid
@@ -1330,6 +1348,9 @@ func (c *Context) collectExpr(
 					Scope:        elseScopeID,
 					Module:       NoModule,
 					TargetModule: NoModule,
+					DataA:        -1,
+					DataB:        -1,
+					DataC:        int(BKTryError),
 				}
 				sid := c.addSymbol(sym)
 				c.declareIn(elseScopeID, sym.Name, sid)
@@ -2068,16 +2089,18 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 
 		elementTypeID := TUnresolved
 		for _, elementExprID := range elementExprIDs {
+			t := c.ExprTypes[elementExprID]
+			if c.Exprs[elementExprID].Kind == EKSpread {
+				t = TypeID(c.Types.Types[t].DataA)
+			}
 			if elementTypeID == TUnresolved {
-				elementTypeID = c.ExprTypes[elementExprID]
-			} else {
-				if c.ExprTypes[elementExprID] != elementTypeID {
-					panic(fmt.Errorf(
-						"type %d != type %d",
-						c.ExprTypes[elementExprID],
-						elementTypeID,
-					))
-				}
+				elementTypeID = t
+			} else if t != elementTypeID {
+				panic(fmt.Errorf(
+					"type %d != type %d",
+					c.ExprTypes[elementExprID],
+					elementTypeID,
+				))
 			}
 		}
 
@@ -2097,7 +2120,12 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	case EKBreak, EKContinue, EKReturn:
 		return TNever
 	case EKVarRef:
-		return c.SymbolTypes[expr.DataA]
+		symbolID := expr.DataA
+		symbol := c.Symbols[symbolID]
+		if symbol.Kind == SKBinding && c.SymbolTypes[symbolID] == TInvalid {
+			return c.getBindingType(SymbolID(symbolID))
+		}
+		return c.SymbolTypes[symbolID]
 	case EKUnresolved:
 		sid, ok := c.lookupIn(ScopeID(expr.DataB), StringID(expr.DataA))
 		if !ok {
@@ -2171,6 +2199,24 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		if !ok {
 			panic("symbol has no members")
 		}
+
+		containerExpr := c.Exprs[expr.DataA]
+		if containerExpr.Kind == EKVarRef {
+			b := c.Symbols[containerExpr.DataA]
+			if b.Kind == SKBinding && b.DataC == int(BKSwitch) && b.DataA != -1 {
+				pattern := c.Exprs[b.DataA]
+				for _, sid := range symbolMembers {
+					if c.Symbols[sid].Kind == SKVariant &&
+						c.Symbols[sid].Name == StringID(pattern.DataB) {
+						symbolMembers = slices.Concat(
+							c.SymbolMembers[SymbolID(sid)],
+							symbolMembers,
+						)
+					}
+				}
+			}
+		}
+
 		for _, sid := range symbolMembers {
 			if c.Symbols[sid].Name == StringID(expr.DataB) {
 				return c.SymbolTypes[sid]
@@ -2207,8 +2253,44 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		}
 		extraIdx := tupleType.DataA + 1 + index
 		return TypeID(c.Types.Extra[extraIdx])
+	case EKSpread:
+		operandTypeID := c.ExprTypes[expr.DataA]
+		operandType := c.Types.Types[operandTypeID]
+		if operandType.Kind != TKSlice {
+			panic("spread of non-slice value")
+		}
+		return operandTypeID
+	case EKSwitch:
+		var armTypes []TypeID
+		for i := 0; i < expr.DataB; i += 4 {
+			bodyExprID := c.Extra[expr.DataA+i+3]
+			armTypes = append(armTypes, c.ExprTypes[bodyExprID])
+		}
+		return c.unifyTypes(armTypes...)
 	default:
 		return TInvalid
+	}
+}
+
+func (c *Context) getBindingType(sid SymbolID) TypeID {
+	symbol := c.Symbols[sid]
+	switch symbol.DataC {
+	case int(BKForIndex):
+		return TInt
+	case int(BKForValue):
+		containerExprTypeID := c.ExprTypes[symbol.DataA]
+		containerExprType := c.Types.Types[containerExprTypeID]
+		return TypeID(containerExprType.DataA)
+	case int(BKTryError):
+		errorSymbol, ok := c.lookupIn(c.Universe, c.Strings.intern("Error"))
+		if !ok {
+			panic("erropr type not declared")
+		}
+		return c.SymbolTypes[errorSymbol]
+	case int(BKSwitch):
+		return c.ExprTypes[symbol.DataB]
+	default:
+		return InvalidTypeID
 	}
 }
 
@@ -2242,9 +2324,11 @@ func (c *Context) getBlockType(expr Expr) TypeID {
 
 func (c *Context) unifyTypes(types ...TypeID) TypeID {
 	result := TInvalid
+	sawNever := false
 	for _, t := range types {
 		switch {
 		case t == TNever:
+			sawNever = true
 			continue
 		case result == TInvalid:
 			result = t
@@ -2254,6 +2338,9 @@ func (c *Context) unifyTypes(types ...TypeID) TypeID {
 		}
 	}
 	if result == TInvalid {
+		if sawNever {
+			return TNever
+		}
 		return TVoid
 	}
 	return result
