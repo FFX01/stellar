@@ -1351,7 +1351,9 @@ func (c *Context) collectExpr(
 		return c.addExpr(expr)
 	case *ast.TryExpr:
 		expr := Expr{
-			Kind: EKTry,
+			Kind:  EKTry,
+			DataB: int(InvalidExprID),
+			DataC: int(NoSymbol),
 		}
 		expr.DataA = int(c.collectExpr(scope, t.Value))
 		if t.ElseValue != nil {
@@ -2327,6 +2329,18 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 			data = append(data, int(c.paramType(SymbolID(paramSymbolID))))
 		}
 		return c.Types.internVariadic(TKFunc, data)
+	case EKTry:
+		operandTypeID := c.ExprTypes[expr.DataA]
+		okTypeID := TypeID(c.Types.Types[operandTypeID].DataA)
+		if expr.DataB != int(InvalidExprID) {
+			elseBodyTypeID := c.ExprTypes[expr.DataB]
+			return c.unifyTypes(okTypeID, elseBodyTypeID)
+		}
+		return okTypeID
+	case EKMust:
+		operandTypeID := c.ExprTypes[expr.DataA]
+		okTypeID := TypeID(c.Types.Types[operandTypeID].DataA)
+		return okTypeID
 	default:
 		return TInvalid
 	}
