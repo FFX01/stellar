@@ -2267,6 +2267,12 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 			armTypes = append(armTypes, c.ExprTypes[bodyExprID])
 		}
 		return c.unifyTypes(armTypes...)
+	case EKForIn:
+		bodyTypeID := c.ExprTypes[c.Extra[expr.DataC+2]]
+		if bodyTypeID == TVoid || bodyTypeID == TNever {
+			return TVoid
+		}
+		return c.Types.internFixed(Type{Kind: TKSlice, DataA: int(bodyTypeID)})
 	default:
 		return TInvalid
 	}
