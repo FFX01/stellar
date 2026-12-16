@@ -1021,6 +1021,14 @@ func (c *Context) collectParams(
 	return out
 }
 
+func (c *Context) paramType(sid SymbolID) TypeID {
+	if c.SymbolTypes[sid] == TInvalid {
+		sym := c.Symbols[sid]
+		c.SymbolTypes[sid] = c.internTypeExpr(c.TypeExprs[sym.DataA])
+	}
+	return c.SymbolTypes[sid]
+}
+
 // extra data layout
 // [<scope id>, <return type id>, <tp count>, <param count>, <type params>..., <params>...]
 func (c *Context) collectFuncSig(
@@ -2146,6 +2154,9 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	case EKVarRef:
 		symbolID := expr.DataA
 		symbol := c.Symbols[symbolID]
+		if symbol.Kind == SKParam {
+			return c.paramType(SymbolID(symbolID))
+		}
 		if symbol.Kind == SKBinding && c.SymbolTypes[symbolID] == TInvalid {
 			return c.getBindingType(SymbolID(symbolID))
 		}
@@ -2210,7 +2221,7 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		calleeType := c.Types.Types[calleeTypeID]
 		switch calleeType.Kind {
 		case TKFunc:
-			return TypeID(c.Types.Extra[calleeType.DataA])
+			return TypeID(c.Types.Extra[calleeType.DataA+1])
 		case TKStruct, TKEnum:
 			return calleeTypeID
 		default:
@@ -2307,6 +2318,15 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 			return TVoid
 		}
 		return c.Types.internFixed(Type{Kind: TKSlice, DataA: int(bodyTypeID)})
+	case EKFunc:
+		returnTypeID := c.internTypeExpr(c.TypeExprs[c.Extra[expr.DataA+1]])
+		paramCount := c.Extra[expr.DataA+3]
+		data := []int{int(returnTypeID), 0, paramCount}
+		start := expr.DataA + 4
+		for _, paramSymbolID := range c.Extra[start : start+paramCount] {
+			data = append(data, int(c.paramType(SymbolID(paramSymbolID))))
+		}
+		return c.Types.internVariadic(TKFunc, data)
 	default:
 		return TInvalid
 	}
