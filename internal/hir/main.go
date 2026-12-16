@@ -306,6 +306,7 @@ const (
 	SCKPackage
 	SCKType
 	SCKFunc
+	SCKLoop
 	SCKBlock
 )
 
@@ -515,6 +516,7 @@ type Context struct {
 
 	// ConstValues holds the folded value of each constant symbol.
 	ConstValues map[SymbolID]ConstValue
+	LoopBreaks  map[ScopeID]bool
 
 	Symbols        []Symbol
 	Exprs          []Expr
@@ -672,6 +674,7 @@ func NewContext(
 		Resolving:      map[SymbolID]bool{},
 		SymbolMembers:  map[SymbolID][]int{},
 		TypeSymbols:    map[TypeID]SymbolID{},
+		LoopBreaks:     map[ScopeID]bool{},
 	}
 
 	c.Types = newTypeInterner()
@@ -1248,7 +1251,8 @@ func (c *Context) collectExpr(
 			DataB: int(InvalidExprID),
 			DataC: -1,
 		}
-		loopScopeID := c.addScope(newScope(scope, SCKBlock))
+		loopScopeID := c.addScope(newScope(scope, SCKLoop))
+		c.LoopBreaks[loopScopeID] = false
 		expr.DataA = int(loopScopeID)
 
 		if t.Container != nil {
@@ -1298,11 +1302,14 @@ func (c *Context) collectExpr(
 			DataA: int(InvalidExprID),
 			DataB: int(InvalidExprID),
 		}
+		loopScopeID := c.addScope(newScope(scope, SCKLoop))
+		c.LoopBreaks[loopScopeID] = false
+		expr.DataC = int(loopScopeID)
 		if t.Condition != nil {
 			expr.DataA = int(c.collectExpr(scope, t.Condition))
 		}
 		if t.Body != nil {
-			expr.DataB = int(c.collectExpr(scope, t.Body))
+			expr.DataB = int(c.collectExpr(loopScopeID, t.Body))
 		}
 		return c.addExpr(expr)
 	case *ast.FunctionExpr:
@@ -1459,13 +1466,18 @@ func (c *Context) collectExpr(
 		expr.DataA = int(c.collectExpr(scope, t.Value))
 		return c.addExpr(expr)
 	case *ast.BreakStmt:
+		target := c.findBreakTarget(scope)
 		expr := Expr{
-			Kind: EKBreak,
+			Kind:  EKBreak,
+			DataA: int(target),
 		}
+		c.LoopBreaks[target] = true
 		return c.addExpr(expr)
 	case *ast.ContinueStmt:
+		target := c.findBreakTarget(scope)
 		expr := Expr{
-			Kind: EKContinue,
+			Kind:  EKContinue,
+			DataA: int(target),
 		}
 		return c.addExpr(expr)
 	case *ast.MemberExpr:
@@ -2070,6 +2082,18 @@ func (c *Context) foldConstants() {
 	}
 }
 
+func (c *Context) findBreakTarget(scope ScopeID) ScopeID {
+	for s := scope; s != NoScope; s = c.Scopes[s].Parent {
+		switch c.Scopes[s].Kind {
+		case SCKLoop:
+			return s
+		case SCKFunc:
+			panic("break outside of loop")
+		}
+	}
+	panic("break outside of loop")
+}
+
 func (c *Context) resolveExprType(expr Expr) TypeID {
 	switch expr.Kind {
 	case EKStrLit:
@@ -2269,6 +2293,16 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		return c.unifyTypes(armTypes...)
 	case EKForIn:
 		bodyTypeID := c.ExprTypes[c.Extra[expr.DataC+2]]
+		if bodyTypeID == TVoid || bodyTypeID == TNever {
+			return TVoid
+		}
+		return c.Types.internFixed(Type{Kind: TKSlice, DataA: int(bodyTypeID)})
+	case EKLoop:
+		// check for infinite loop
+		if expr.DataA == int(InvalidExprID) && !c.LoopBreaks[ScopeID(expr.DataC)] {
+			return TNever
+		}
+		bodyTypeID := c.ExprTypes[expr.DataB]
 		if bodyTypeID == TVoid || bodyTypeID == TNever {
 			return TVoid
 		}
