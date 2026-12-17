@@ -498,6 +498,7 @@ var ekString = map[ExprKind]string{
 
 type ExprID int
 
+const NoExpressionID ExprID = -2
 const InvalidExprID ExprID = -1
 
 type Expr struct {
@@ -1549,19 +1550,32 @@ func (c *Context) collectExpr(
 		return c.addExpr(expr)
 	case *ast.ResultExpr:
 		expr := Expr{
-			Kind: EKResult,
+			Kind:  EKResult,
+			DataB: int(InvalidExprID),
 		}
 		if t.IsError {
+			if t.Value == nil {
+				panic("empty error result")
+			}
 			expr.DataA = 1
 		}
-		expr.DataB = int(c.collectExpr(scope, t.Value))
+		if t.Value != nil {
+			expr.DataB = int(c.collectExpr(scope, t.Value))
+		} else {
+			expr.DataB = int(NoExpressionID)
+		}
 		return c.addExpr(expr)
 	case *ast.MaybeExpr:
 		expr := Expr{
 			Kind: EKMaybe,
 		}
 		if t.IsNone {
+			if t.Value != nil {
+				panic("non-empty None Maybe")
+			}
 			expr.DataA = 1
+		} else if !t.IsNone && t.Value == nil {
+			panic("empty Some()")
 		}
 		if t.Value != nil {
 			expr.DataB = int(c.collectExpr(scope, t.Value))
@@ -2341,6 +2355,28 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		operandTypeID := c.ExprTypes[expr.DataA]
 		okTypeID := TypeID(c.Types.Types[operandTypeID].DataA)
 		return okTypeID
+	case EKResult:
+		if expr.DataA == 1 {
+			return c.Types.internFixed(Type{Kind: TKResult, DataA: int(TNever)})
+		}
+		typ := Type{Kind: TKResult}
+		if expr.DataB != int(NoExpressionID) {
+			typ.DataA = int(c.ExprTypes[expr.DataB])
+		} else {
+			typ.DataA = int(TVoid)
+		}
+		return c.Types.internFixed(typ)
+	case EKMaybe:
+		if expr.DataA == 1 {
+			return c.Types.internFixed(Type{Kind: TKMaybe, DataA: int(TNever)})
+		}
+		typ := Type{Kind: TKMaybe}
+		if expr.DataB != int(NoExpressionID) {
+			typ.DataA = int(c.ExprTypes[expr.DataB])
+		} else {
+			typ.DataA = int(TVoid)
+		}
+		return c.Types.internFixed(typ)
 	default:
 		return TInvalid
 	}
@@ -2408,7 +2444,24 @@ func (c *Context) unifyTypes(types ...TypeID) TypeID {
 			result = t
 			continue
 		case result != t:
-			return TInvalid
+			if result < 0 || t < 0 {
+				return TInvalid
+			}
+			resultType, tType := c.Types.Types[result], c.Types.Types[t]
+			switch {
+			case resultType.Kind == TKResult && tType.Kind == TKResult,
+				resultType.Kind == TKMaybe && tType.Kind == TKMaybe:
+				switch {
+				case resultType.DataA == int(TNever):
+					result = t
+				case tType.DataA == int(TNever):
+					continue
+				default:
+					return TInvalid
+				}
+			default:
+				return TInvalid
+			}
 		}
 	}
 	if result == TInvalid {
