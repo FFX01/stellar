@@ -1,13 +1,17 @@
+// Command compile runs all stages of the frontend on a Stellar file: the
+// loader (lexer and parser), the HIR passes, and the checker.
 package main
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
-	"stellar/internal/compile"
+	"path/filepath"
+	"stellar/internal/checker"
 	"stellar/internal/hir"
-	"stellar/internal/lexer"
-	"stellar/internal/parser"
+	"stellar/internal/loader"
+	"stellar/lib"
 )
 
 func main() {
@@ -15,39 +19,29 @@ func main() {
 		log.Fatal("No file provided")
 	}
 
-	filePath := os.Args[1]
-	content, err := os.ReadFile(filePath)
+	preludeFS, err := fs.Sub(lib.PreludeFS, "prelude")
 	if err != nil {
-		log.Fatal("File does not exist")
+		log.Fatal(err)
+	}
+	preludeLoader := loader.New(preludeFS)
+	if _, err := preludeLoader.Load(preludeFS, "main.solr", nil); err != nil {
+		log.Fatal(err)
 	}
 
-	lexer := lexer.NewLexer(string(content))
-	tokens := lexer.Run()
-	lexerErrors := lexer.Errors()
-	if len(lexerErrors) > 0 {
-		for _, e := range lexerErrors {
-			fmt.Println(e.Message)
+	path := os.Args[1]
+	userFS := os.DirFS(filepath.Dir(path))
+	ld := loader.New(userFS)
+	if _, err := ld.Load(userFS, filepath.Base(path), nil); err != nil {
+		log.Fatal(err)
+	}
+	if len(ld.Errors) > 0 {
+		for _, e := range ld.Errors {
+			fmt.Println(e)
 		}
-		log.Fatal("Stoping due to lexer errors.")
+		log.Fatal("Loader errors, stopping...")
 	}
 
-	p := parser.NewParser(tokens)
-	program := p.Parse()
-	if p.HasErrors() {
-		p.PrintErrors()
-		log.Fatal("Parser errors, stopping...")
-	}
-
-	a := hir.NewAnalyzer()
-	a.Run(program)
-
-	// file, err := os.Create("log.txt")
-	// if err != nil {
-	// 	log.Fatal(err)
-	// }
-	// defer file.Close()
-	// writer := bufio.NewWriter(os.Stdout)
-	a.Dump()
-	// writer.Flush()
-	compile.Compile(a)
+	ctx := hir.NewContext(preludeLoader.Order, ld.Order)
+	ctx.Run()
+	checker.Check(ctx)
 }
