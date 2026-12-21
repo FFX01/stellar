@@ -2138,25 +2138,25 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	case EKSliceLit:
 		length := c.Extra[expr.DataA]
 		if length < 1 {
-			return TUnresolved
+			return c.Types.internFixed(Type{Kind: TKSlice, DataA: int(TNever)})
 		}
 		elementExprIDs := c.getExtraRange(expr.DataA)
 
-		elementTypeID := TUnresolved
+		elementTypeID := TNever
 		for _, elementExprID := range elementExprIDs {
 			t := c.ExprTypes[elementExprID]
 			if c.Exprs[elementExprID].Kind == EKSpread {
 				t = TypeID(c.Types.Types[t].DataA)
 			}
-			if elementTypeID == TUnresolved {
-				elementTypeID = t
-			} else if t != elementTypeID {
+			joined, ok := c.joinTypes(elementTypeID, t)
+			if !ok {
 				panic(fmt.Errorf(
 					"type %d != type %d",
-					c.ExprTypes[elementExprID],
+					t,
 					elementTypeID,
 				))
 			}
+			elementTypeID = joined
 		}
 
 		return c.Types.internFixed(Type{
@@ -2633,6 +2633,36 @@ func (c *Context) getBlockType(expr Expr) TypeID {
 	return TVoid
 }
 
+// joinTypes gives the common type of a and b. A Never part fits any type,
+// for example []Never and []int give []int.
+func (c *Context) joinTypes(a, b TypeID) (TypeID, bool) {
+	if a == b {
+		return a, true
+	}
+	if a == TNever {
+		return b, true
+	}
+	if b == TNever {
+		return a, true
+	}
+	if a < 0 || b < 0 {
+		return TInvalid, false
+	}
+	ta, tb := c.Types.Types[a], c.Types.Types[b]
+	if ta.Kind != tb.Kind {
+		return TInvalid, false
+	}
+	switch ta.Kind {
+	case TKSlice, TKMaybe, TKResult:
+		inner, ok := c.joinTypes(TypeID(ta.DataA), TypeID(tb.DataA))
+		if !ok {
+			return TInvalid, false
+		}
+		return c.Types.internFixed(Type{Kind: ta.Kind, DataA: int(inner)}), true
+	}
+	return TInvalid, false
+}
+
 func (c *Context) unifyTypes(types ...TypeID) TypeID {
 	result := TInvalid
 	sawNever := false
@@ -2645,24 +2675,11 @@ func (c *Context) unifyTypes(types ...TypeID) TypeID {
 			result = t
 			continue
 		case result != t:
-			if result < 0 || t < 0 {
+			joined, ok := c.joinTypes(result, t)
+			if !ok {
 				return TInvalid
 			}
-			resultType, tType := c.Types.Types[result], c.Types.Types[t]
-			switch {
-			case resultType.Kind == TKResult && tType.Kind == TKResult,
-				resultType.Kind == TKMaybe && tType.Kind == TKMaybe:
-				switch {
-				case resultType.DataA == int(TNever):
-					result = t
-				case tType.DataA == int(TNever):
-					continue
-				default:
-					return TInvalid
-				}
-			default:
-				return TInvalid
-			}
+			result = joined
 		}
 	}
 	if result == TInvalid {
