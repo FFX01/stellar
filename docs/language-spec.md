@@ -779,9 +779,8 @@ fn f() -> int {
 ### 8.1 `Result`
 `Result[T]`, written `T!`, is either `Ok(value)` or `Err(error)`, where `error` is an
 `Error`. It is used when an operation can **fail with a reason**. `void!` is a result with no
-payload: `Ok()`, `Err(e)`. A bare `Result`, with no type argument, means `Result[void]`, so
-`fn save() -> Result` and `fn save() -> void!` are the same. `Maybe` always needs its type
-argument.
+payload: `Ok()`, `Err(e)`. `Result` and `Maybe` always need one type argument. A bare
+`Result` is an error, so write `fn save() -> void!`, not `fn save() -> Result`.
 ```solr
 fn parseAge(s: str) -> int! {
     if s == "" { return Err(Error(msg="empty input")); }

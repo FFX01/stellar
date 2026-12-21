@@ -28,8 +28,8 @@ Source of truth for this iteration: `reference_programs/todo-cli/main.st`.
 ## 1. Functions & return types [resolved]
 
 - Return type uses `->` only. `=>` is **match-arm** syntax, never a return annotation.
-- A bare `Result` (no type args) is sugar for `Result[void]` — i.e. the function
-  returns either `Ok(void)` or `Err(Error)`.
+- A bare `Result` (no type args) is an error. Write `void!` for a function that
+  returns either `Ok()` or `Err(Error)`.
 - `Result[T]` is the success-type-parameterized form.
 
 ## 2. Error handling [resolved]
@@ -72,7 +72,7 @@ Source of truth for this iteration: `reference_programs/todo-cli/main.st`.
   Result/Maybe are just the built-in instances.
 - `try` is currently tied to Result/Maybe only (no `Tryable` protocol yet). Generalize
   later if user types need to be try-able.
-- `Result[void]` = bare `Result` (section 1): uses `Ok()` with no payload; `Maybe[void]`
+- `Result[void]` = `void!` (section 1): uses `Ok()` with no payload; `Maybe[void]`
   uses `Some()`. Payload and void constructors are uniform across enums.
 - **Still open (§7 in status):** Result vs Maybe as *channels* — whether indexing /
   lookup-miss returns `Maybe` (not found = expected) or `Result` (out of range = error).
