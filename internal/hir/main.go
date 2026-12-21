@@ -873,6 +873,10 @@ func (c *Context) collectInterfaceDecl(
 	sym.DataA = int(c.addInterfaceMeta(meta))
 
 	sid := c.addSymbol(sym)
+	c.SymbolMembers[sid] = []int{}
+	for _, methodSymbolID := range meta.Methods {
+		c.SymbolMembers[sid] = append(c.SymbolMembers[sid], int(methodSymbolID))
+	}
 	c.declareIn(scid, name, sid)
 }
 
@@ -2176,9 +2180,8 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		if symbol.Kind == SKParam {
 			return c.paramType(SymbolID(symbolID))
 		}
-		if symbol.Kind == SKBinding && c.SymbolTypes[symbolID] == TInvalid {
-			bindingTypeID := c.getBindingType(SymbolID(symbolID))
-			c.SymbolTypes[symbolID] = bindingTypeID
+		if symbol.Kind == SKBinding {
+			return c.bindingType(SymbolID(symbolID))
 		}
 		return c.SymbolTypes[symbolID]
 	case EKUnresolved:
@@ -2241,59 +2244,14 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		calleeType := c.Types.Types[calleeTypeID]
 		switch calleeType.Kind {
 		case TKFunc:
-			return TypeID(c.Types.Extra[calleeType.DataA+1])
+			return c.callType(expr, calleeType)
 		case TKStruct, TKEnum:
 			return calleeTypeID
 		default:
 			panic("invalid lhs in call expr")
 		}
 	case EKMember:
-		containerExprTypeID := c.ExprTypes[expr.DataA]
-		symbolID := c.TypeSymbols[containerExprTypeID]
-		containerSymbol := c.Symbols[symbolID]
-
-		if containerSymbol.Kind == SKModule {
-			moduleScope := c.Modules[containerSymbol.Module].Scope
-			memberSymbolID, ok := c.lookupIn(moduleScope, StringID(expr.DataB))
-			if !ok {
-				panic(fmt.Errorf(
-					"module %s has no symbol %s",
-					c.Strings.Get(containerSymbol.Name),
-					c.Strings.Get(StringID(expr.DataB)),
-				))
-			} else {
-				return c.SymbolTypes[memberSymbolID]
-			}
-		}
-
-		symbolMembers, ok := c.SymbolMembers[symbolID]
-		if !ok {
-			panic("symbol has no members")
-		}
-
-		containerExpr := c.Exprs[expr.DataA]
-		if containerExpr.Kind == EKVarRef {
-			b := c.Symbols[containerExpr.DataA]
-			if b.Kind == SKBinding && b.DataC == int(BKSwitch) && b.DataA != -1 {
-				pattern := c.Exprs[b.DataA]
-				for _, sid := range symbolMembers {
-					if c.Symbols[sid].Kind == SKVariant &&
-						c.Symbols[sid].Name == StringID(pattern.DataB) {
-						symbolMembers = slices.Concat(
-							c.SymbolMembers[SymbolID(sid)],
-							symbolMembers,
-						)
-					}
-				}
-			}
-		}
-
-		for _, sid := range symbolMembers {
-			if c.Symbols[sid].Name == StringID(expr.DataB) {
-				return c.SymbolTypes[sid]
-			}
-		}
-		panic("member not found")
+		return c.memberType(expr)
 	case EKSubscript:
 		receiverTypeID := c.ExprTypes[expr.DataA]
 		receiverType := c.Types.Types[receiverTypeID]
@@ -2334,11 +2292,21 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	case EKSwitch:
 		var armTypes []TypeID
 		for i := 0; i < expr.DataB; i += 4 {
+			// [scope, pattern, binding, body]
+			if bindingSymbolID := c.Extra[expr.DataA+i+2]; bindingSymbolID != -1 {
+				c.bindingType(SymbolID(bindingSymbolID))
+			}
 			bodyExprID := c.Extra[expr.DataA+i+3]
 			armTypes = append(armTypes, c.ExprTypes[bodyExprID])
 		}
 		return c.unifyTypes(armTypes...)
 	case EKForIn:
+		// [idxBinding, valBinding, body]
+		for _, bindingSymbolID := range c.Extra[expr.DataC : expr.DataC+2] {
+			if bindingSymbolID != int(NoSymbol) {
+				c.bindingType(SymbolID(bindingSymbolID))
+			}
+		}
 		bodyTypeID := c.ExprTypes[c.Extra[expr.DataC+2]]
 		if bodyTypeID == TVoid || bodyTypeID == TNever {
 			return TVoid
@@ -2364,6 +2332,9 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		}
 		return c.Types.internVariadic(TKFunc, data)
 	case EKTry:
+		if expr.DataC != int(NoSymbol) {
+			c.bindingType(SymbolID(expr.DataC))
+		}
 		operandTypeID := c.ExprTypes[expr.DataA]
 		okTypeID := TypeID(c.Types.Types[operandTypeID].DataA)
 		if expr.DataB != int(InvalidExprID) {
@@ -2400,6 +2371,216 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	default:
 		return TInvalid
 	}
+}
+
+// memberType gives the type of the member expression `container.name`.
+func (c *Context) memberType(expr Expr) TypeID {
+	name := StringID(expr.DataB)
+	container := c.Exprs[expr.DataA]
+
+	// A module has no type, so look at the container expression.
+	if container.Kind == EKVarRef {
+		if mod := c.Symbols[container.DataA]; mod.Kind == SKModule {
+			scope := c.GetScope(c.Modules[mod.TargetModule].Scope)
+			// Read the module scope only. Its parents are the prelude
+			// and the universe.
+			sid, ok := scope.Symbols[name]
+			if !ok {
+				panic(fmt.Errorf(
+					"module `%s` has no symbol `%s`",
+					c.Strings.Get(mod.Name),
+					c.Strings.Get(name),
+				))
+			}
+			return c.SymbolTypes[sid]
+		}
+	}
+
+	owner, ok := c.memberOwner(c.ExprTypes[expr.DataA])
+	if !ok {
+		panic(fmt.Errorf(
+			"type %d has no members, member `%s`",
+			c.ExprTypes[expr.DataA],
+			c.Strings.Get(name),
+		))
+	}
+	members := c.SymbolMembers[owner]
+	if variantID, ok := c.bindingVariant(container, members); ok {
+		members = slices.Concat(c.SymbolMembers[variantID], members)
+	}
+	if sid, ok := c.findMember(members, name); ok {
+		return c.SymbolTypes[sid]
+	}
+	panic(fmt.Errorf("member `%s` not found", c.Strings.Get(name)))
+}
+
+// memberOwner gives the symbol that holds the members of a type. A type
+// parameter uses the members of its bound.
+func (c *Context) memberOwner(tid TypeID) (SymbolID, bool) {
+	if tid < 0 {
+		return NoSymbol, false
+	}
+	if t := c.Types.Types[tid]; t.Kind == TKTypeParam {
+		if t.DataB == int(NoTypeID) {
+			return NoSymbol, false
+		}
+		tid = TypeID(t.DataB)
+	}
+	sid, ok := c.TypeSymbols[tid]
+	return sid, ok
+}
+
+// bindingVariant gives the variant symbol of a switch binding with a
+// variant case, for example `a` in `Action.Add as a`.
+func (c *Context) bindingVariant(
+	container Expr, members []int,
+) (SymbolID, bool) {
+	if container.Kind != EKVarRef {
+		return NoSymbol, false
+	}
+	b := c.Symbols[container.DataA]
+	if b.Kind != SKBinding || b.DataC != int(BKSwitch) || b.DataA == -1 {
+		return NoSymbol, false
+	}
+	pattern := c.Exprs[b.DataA]
+	if pattern.Kind != EKMember {
+		return NoSymbol, false
+	}
+	sid, ok := c.findMember(members, StringID(pattern.DataB))
+	if !ok || c.Symbols[sid].Kind != SKVariant {
+		return NoSymbol, false
+	}
+	return sid, true
+}
+
+// findMember gives the member symbol with the name.
+func (c *Context) findMember(members []int, name StringID) (SymbolID, bool) {
+	for _, sid := range members {
+		if c.Symbols[sid].Name == name {
+			return SymbolID(sid), true
+		}
+	}
+	return NoSymbol, false
+}
+
+// bindingType gives the type of a binding symbol and stores it.
+func (c *Context) bindingType(sid SymbolID) TypeID {
+	if c.SymbolTypes[sid] == TInvalid {
+		c.SymbolTypes[sid] = c.getBindingType(sid)
+	}
+	return c.SymbolTypes[sid]
+}
+
+// callType gives the result type of a call to a function type. It
+// replaces the type parameters in the return type with the argument types.
+func (c *Context) callType(call Expr, funcType Type) TypeID {
+	// [count, ret, tpCount, pCount, tps..., params...]
+	start := funcType.DataA + 1
+	returnTypeID := TypeID(c.Types.Extra[start])
+	tpCount := c.Types.Extra[start+1]
+	pCount := c.Types.Extra[start+2]
+	if tpCount == 0 {
+		return returnTypeID
+	}
+	paramStart := start + 3 + tpCount
+	params := c.Types.Extra[paramStart : paramStart+pCount]
+
+	// [argCount, name, expr, name, expr, ...]
+	argCount := c.Extra[call.DataB]
+	// A method type has `self` as its first parameter, but the call has
+	// no argument for it. Thus match the arguments to the last parameters.
+	offset := pCount - argCount
+	if offset < 0 {
+		panic("too many arguments in call")
+	}
+	bindings := map[int]TypeID{}
+	for i := range argCount {
+		argExprID := c.Extra[call.DataB+2+2*i]
+		c.bindTypeParams(
+			TypeID(params[offset+i]), c.ExprTypes[argExprID], bindings,
+		)
+	}
+	return c.substitute(returnTypeID, bindings)
+}
+
+// bindTypeParams matches a parameter type with an argument type. It
+// records the argument type of each type parameter in bindings.
+func (c *Context) bindTypeParams(
+	param, arg TypeID, bindings map[int]TypeID,
+) {
+	if param < 0 || arg < 0 {
+		return
+	}
+	p := c.Types.Types[param]
+	if p.Kind == TKTypeParam {
+		if _, ok := bindings[p.DataA]; !ok {
+			bindings[p.DataA] = arg
+		}
+		return
+	}
+	a := c.Types.Types[arg]
+	if p.Kind != a.Kind {
+		return
+	}
+	switch p.Kind {
+	case TKSlice, TKMaybe, TKResult:
+		c.bindTypeParams(TypeID(p.DataA), TypeID(a.DataA), bindings)
+	case TKTuple, TKFunc:
+		pItems, aItems := c.typeItems(p), c.typeItems(a)
+		if len(pItems) != len(aItems) {
+			return
+		}
+		for i := range pItems {
+			c.bindTypeParams(TypeID(pItems[i]), TypeID(aItems[i]), bindings)
+		}
+	}
+}
+
+// substitute replaces the type parameters in a type with their bindings.
+func (c *Context) substitute(tid TypeID, bindings map[int]TypeID) TypeID {
+	if tid < 0 {
+		return tid
+	}
+	t := c.Types.Types[tid]
+	switch t.Kind {
+	case TKTypeParam:
+		if b, ok := bindings[t.DataA]; ok {
+			return b
+		}
+		return tid
+	case TKSlice, TKMaybe, TKResult:
+		inner := c.substitute(TypeID(t.DataA), bindings)
+		return c.Types.internFixed(Type{Kind: t.Kind, DataA: int(inner)})
+	case TKTuple:
+		var items []int
+		for _, item := range c.typeItems(t) {
+			items = append(items, int(c.substitute(TypeID(item), bindings)))
+		}
+		return c.Types.internVariadic(TKTuple, items)
+	case TKFunc:
+		// [ret, tpCount, pCount, tps..., params...]
+		start := t.DataA + 1
+		count := c.Types.Extra[t.DataA]
+		items := slices.Clone(c.Types.Extra[start : start+count])
+		items[0] = int(c.substitute(TypeID(items[0]), bindings))
+		for i := 3; i < len(items); i++ {
+			items[i] = int(c.substitute(TypeID(items[i]), bindings))
+		}
+		return c.Types.internVariadic(TKFunc, items)
+	default:
+		return tid
+	}
+}
+
+// typeItems gives the TypeIDs in a tuple or function type. For a function
+// type, the list does not include the two counts.
+func (c *Context) typeItems(t Type) []int {
+	start := t.DataA + 1
+	items := c.Types.Extra[start : start+c.Types.Extra[t.DataA]]
+	if t.Kind == TKFunc {
+		return slices.Concat(items[:1], items[3:])
+	}
+	return items
 }
 
 func (c *Context) getBindingType(sid SymbolID) TypeID {
