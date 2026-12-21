@@ -81,6 +81,9 @@ type StringID int
 
 const InvalidStringID StringID = -1
 
+var ResultName StringID = -2
+var MaybeName StringID = -3
+
 func (sid StringID) LitterDump(w io.Writer) {
 	w.Write([]byte(": " + stringInterner.Get(sid)))
 }
@@ -218,9 +221,8 @@ const (
 )
 
 const (
-	InvalidTypeID TypeID = -1
-	TUnresolved   TypeID = -2
-	NoTypeID      TypeID = -3
+	TUnresolved TypeID = -2
+	NoTypeID    TypeID = -3
 )
 
 type TypeKind uint8
@@ -281,6 +283,7 @@ const (
 	SKConst
 	SKField
 	SKBuiltinType
+	SKBuiltinGeneric
 	SKSelfType
 	SKBinding
 )
@@ -541,13 +544,6 @@ type Context struct {
 	Resolving map[SymbolID]bool
 }
 
-func (c *Context) getSymbolType(sid SymbolID) (TypeID, bool) {
-	if sid < 0 || int(sid) >= len(c.SymbolTypes) {
-		return InvalidTypeID, false
-	}
-	return c.SymbolTypes[sid], true
-}
-
 func (c *Context) enclosingTopLevelScope(
 	scope ScopeID,
 ) ScopeID {
@@ -723,9 +719,10 @@ func NewContext(
 	}
 
 	rname := c.Strings.intern("Result")
+	ResultName = rname
 	rsid := c.addSymbol(Symbol{
 		Name:         rname,
-		Kind:         SKBuiltinType,
+		Kind:         SKBuiltinGeneric,
 		IsPublic:     true,
 		Scope:        c.Universe,
 		Module:       builtinMod,
@@ -734,9 +731,10 @@ func NewContext(
 	c.declareIn(c.Universe, rname, rsid)
 
 	mname := c.Strings.intern("Maybe")
+	MaybeName = mname
 	msid := c.addSymbol(Symbol{
 		Name:         mname,
-		Kind:         SKBuiltinType,
+		Kind:         SKBuiltinGeneric,
 		IsPublic:     true,
 		Scope:        c.Universe,
 		Module:       builtinMod,
@@ -1615,6 +1613,20 @@ func (c *Context) resolveTypeExpr(scope ScopeID, t ast.Type) TypeExprID {
 			DataB: int(scope),
 			DataC: int(NoModule),
 		}
+
+		switch {
+		case name == ResultName && len(t.Args) == 1:
+			te.Kind = TEKResult
+			te.DataA = int(c.resolveTypeExpr(scope, t.Args[0]))
+			return c.addTypeExpr(te)
+		case name == MaybeName && len(t.Args) == 1:
+			te.Kind = TEKMaybe
+			te.DataA = int(c.resolveTypeExpr(scope, t.Args[0]))
+			return c.addTypeExpr(te)
+		case (name == ResultName || name == MaybeName) && len(t.Args) != 1:
+			panic("invalid result or maybe type")
+		}
+
 		if len(t.Path) > 0 {
 			if len(t.Path) > 1 {
 				panic(fmt.Errorf(
@@ -1881,6 +1893,12 @@ func (c *Context) internNominalTypes() {
 		case SKAlias:
 			tid := c.internTypeExpr(c.TypeExprs[sym.DataA])
 			c.SymbolTypes[sym.ID] = tid
+		case SKSelfType:
+			if sym.DataA == int(NoTypeExpr) {
+				c.SymbolTypes[sym.ID] = TSelf
+			} else {
+				c.SymbolTypes[sym.ID] = c.internTypeExpr(c.TypeExprs[sym.DataA])
+			}
 		}
 	}
 }
@@ -1888,7 +1906,7 @@ func (c *Context) internNominalTypes() {
 func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 	switch expr.Kind {
 	case TEKInvalid:
-		return InvalidTypeID
+		panic("invalid type expression")
 	case TEKNamed:
 		sid, ok := c.lookupIn(ScopeID(expr.DataB), StringID(expr.DataA))
 		if !ok && expr.DataC != int(NoModule) {
@@ -1918,14 +1936,10 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 			if sym.DataA != int(NoTypeExpr) {
 				return c.internTypeExpr(c.TypeExprs[sym.DataA])
 			}
-			return InvalidTypeID
+			panic("alias has no target")
 		}
 
-		if tid, ok := c.getSymbolType(sid); ok {
-			return tid
-		} else {
-			panic("Type not found!")
-		}
+		return c.SymbolTypes[sid]
 	case TEKSlice:
 		typ := Type{
 			Kind: TKSlice,
@@ -1978,7 +1992,7 @@ func (c *Context) internTypeExpr(expr TypeExpr) TypeID {
 			DataA: int(elemTypeID),
 		})
 	}
-	return InvalidTypeID
+	panic("unknown type expression")
 }
 
 // layout: [rt, tpCount, pCount, tps..., params...]
@@ -2601,7 +2615,7 @@ func (c *Context) getBindingType(sid SymbolID) TypeID {
 	case int(BKSwitch):
 		return c.ExprTypes[symbol.DataB]
 	default:
-		return InvalidTypeID
+		panic("unknown binding type")
 	}
 }
 

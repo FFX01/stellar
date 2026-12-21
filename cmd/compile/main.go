@@ -3,6 +3,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io/fs"
 	"log"
@@ -15,7 +16,9 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
+	dumpHIR := flag.Bool("dump-hir", false, "print the HIR tables")
+	flag.Parse()
+	if flag.NArg() < 1 {
 		log.Fatal("No file provided")
 	}
 
@@ -28,7 +31,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	path := os.Args[1]
+	path := flag.Arg(0)
 	userFS := os.DirFS(filepath.Dir(path))
 	ld := loader.New(userFS)
 	if _, err := ld.Load(userFS, filepath.Base(path), nil); err != nil {
@@ -43,5 +46,15 @@ func main() {
 
 	ctx := hir.NewContext(preludeLoader.Order, ld.Order)
 	ctx.Run()
-	checker.Check(ctx)
+	if *dumpHIR {
+		ctx.Dump()
+	}
+
+	checkErrors := checker.Check(ctx)
+	if len(checkErrors) > 0 {
+		for _, e := range checkErrors {
+			fmt.Println(e)
+		}
+		log.Fatal("Checker errors, stopping...")
+	}
 }
