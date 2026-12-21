@@ -1218,7 +1218,10 @@ func (c *Context) collectExpr(
 			bindingSymbolID := -1
 			bodyExprID := -1
 			if arm.Case != nil {
-				patternExprID = int(c.collectExpr(scope, arm.Case))
+				ident, ok := arm.Case.(*ast.IdentifierExpr)
+				if !ok || ident.Value != "_" {
+					patternExprID = int(c.collectExpr(scope, arm.Case))
+				}
 			}
 			if arm.Binding != nil {
 				name := c.Strings.intern(arm.Binding.Value)
@@ -2174,7 +2177,8 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 			return c.paramType(SymbolID(symbolID))
 		}
 		if symbol.Kind == SKBinding && c.SymbolTypes[symbolID] == TInvalid {
-			return c.getBindingType(SymbolID(symbolID))
+			bindingTypeID := c.getBindingType(SymbolID(symbolID))
+			c.SymbolTypes[symbolID] = bindingTypeID
 		}
 		return c.SymbolTypes[symbolID]
 	case EKUnresolved:
@@ -2182,7 +2186,7 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		if !ok {
 			panic(fmt.Errorf(
 				"`%s` not found",
-				c.Strings.Get(StringID(expr.DataB)),
+				c.Strings.Get(StringID(expr.DataA)),
 			))
 		}
 		return c.SymbolTypes[sid]
@@ -2199,7 +2203,7 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 		}
 	case EKUnary:
 		valueTypeID := c.ExprTypes[expr.DataA]
-		switch expr.DataB {
+		switch expr.Op {
 		case int(OpNot):
 			if valueTypeID != TBool {
 				panic("not operator on non bool operand")
@@ -2246,6 +2250,22 @@ func (c *Context) resolveExprType(expr Expr) TypeID {
 	case EKMember:
 		containerExprTypeID := c.ExprTypes[expr.DataA]
 		symbolID := c.TypeSymbols[containerExprTypeID]
+		containerSymbol := c.Symbols[symbolID]
+
+		if containerSymbol.Kind == SKModule {
+			moduleScope := c.Modules[containerSymbol.Module].Scope
+			memberSymbolID, ok := c.lookupIn(moduleScope, StringID(expr.DataB))
+			if !ok {
+				panic(fmt.Errorf(
+					"module %s has no symbol %s",
+					c.Strings.Get(containerSymbol.Name),
+					c.Strings.Get(StringID(expr.DataB)),
+				))
+			} else {
+				return c.SymbolTypes[memberSymbolID]
+			}
+		}
+
 		symbolMembers, ok := c.SymbolMembers[symbolID]
 		if !ok {
 			panic("symbol has no members")
